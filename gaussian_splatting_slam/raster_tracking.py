@@ -1,6 +1,7 @@
 """Direct RGB-D pose optimization using gsplat projection and a frozen map."""
 
 import math
+import os
 
 import numpy as np
 import torch
@@ -11,7 +12,7 @@ from gsplat.sh import spherical_harmonics
 from nerfstudio.models.splatfacto import projection_matrix
 from scipy.spatial.transform import Rotation
 
-from .tracking_raster import rasterize
+from .tracking_raster import render_channels
 
 
 class _PoseProjection(torch.autograd.Function):
@@ -112,6 +113,9 @@ class FrozenMap:
         self.quats = F.normalize(model.quats.detach())
         self.scales = model.scales.exp()
         self.opacity = model.opacities.sigmoid()
+        geometry = getattr(model, "geometry_logits", None)
+        self.geometry = None if geometry is None else geometry.sigmoid()
+        self.ray = "ray" in os.getenv("SPLAT_EXPERIMENTS", "").split(",")
         degree = min(model.step // model.config.sh_degree_interval, model.config.sh_degree)
         features = torch.cat((model.features_dc[:, None], model.features_rest), 1)
         self.colors = (
@@ -168,7 +172,15 @@ class FrozenMap:
                 order = z.new_zeros(self.group_count)
                 order.scatter_reduce_(0, self.order_groups, full_z, "mean", include_self=False)
                 sort_depth = order[self.order_groups]
-        image, alpha = rasterize(
+        slopes = None
+        if self.ray:
+            from .ray_surface import ray_slopes
+
+            # The frozen-map pose increment rotates about world axes.
+            turn = F.normalize(torch.cat((delta.new_ones(1), delta[:3] * 0.5)), dim=0)
+            basis = self.pose[:3, :3].T @ quat_to_rotmat(turn[None])[0]
+            slopes = ray_slopes(xy, self.quats, self.scales, basis, self.projection[2:6])
+        image, alpha, _, color_alpha = render_channels(
             xy,
             sort_depth,
             radii,
@@ -178,9 +190,15 @@ class FrozenMap:
             self.opacity,
             self.h,
             self.w,
+            mapping=False,
+            geometry=self.geometry,
+            slopes=slopes,
         )
         if not normalize:
             return image[..., :3], image[..., 3], alpha
+        if self.geometry is not None:
+            rgb = image[..., :3] / color_alpha[..., None].clamp_min(1e-5)
+            return rgb, image[..., 3] / alpha.clamp_min(1e-5), alpha
         normalized = image / alpha[..., None].clamp_min(1e-5)
         return normalized[..., :3], normalized[..., 3], alpha
 

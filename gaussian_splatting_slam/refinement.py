@@ -7,6 +7,7 @@ from gsplat._torch_impl import quat_to_rotmat
 from scipy.spatial import cKDTree
 
 from .map_policy import retention_score
+from .opacity import split_children
 from .tracking_raster import constants
 
 
@@ -26,7 +27,8 @@ def adaptive_scales(points, depth, grid_scales):
 class DensityControl:
     """Collect per-Gaussian screen gradients over the actual mapping views."""
 
-    def __init__(self, points, densify, prune, *, native=False, conservative=False):
+    def __init__(self, points, densify, prune, *, native=False, conservative=False, transmit=False):
+        self.transmit = transmit
         self.native = native
         self.conservative = conservative
         self.densify = densify
@@ -182,11 +184,15 @@ class DensityControl:
             name: getattr(model, name)[source]
             for name in ("means", "quats", "scales", "features_dc", "features_rest", "opacities")
         }
+        if hasattr(model, "geometry_logits"):
+            extra["geometry_logits"] = model.geometry_logits[source]
         n = len(split)
         if n:
             scales = model.scales[split].exp()
             axes = quat_to_rotmat(torch.nn.functional.normalize(model.quats[split]))
-            if self.native:
+            if self.transmit:
+                split_children(extra, n, scales, axes)
+            elif self.native:
                 # Two independent local Gaussian offsets, rotated into world axes.
                 offsets = torch.randn_like(extra["means"][: 2 * n]) * scales.repeat(2, 1)
                 extra["means"][: 2 * n] += torch.bmm(
@@ -198,6 +204,7 @@ class DensityControl:
                 shift = direction * (size[split, None] * 0.5)
                 extra["means"][:n] += shift
                 extra["means"][n : 2 * n] -= shift
-            extra["scales"][: 2 * n] -= math.log(1.6)
+            if not self.transmit:
+                extra["scales"][: 2 * n] -= math.log(1.6)
         result = keep, extra, len(clone), n, pruned
         return (*result, source) if return_parents else result

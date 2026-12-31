@@ -209,3 +209,77 @@ def rasterize_map(xy, sort_depth, radii, conics, hits, features, opacity, height
         width,
         True,
     )
+
+
+class _SurfaceRaster(torch.autograd.Function):
+    """Composite inverse-depth planes and optional second moments in one traversal."""
+
+    @staticmethod
+    def forward(ctx, xy, conics, features, opacity, slopes, ids, bins, h, w, moments):
+        import _splatslam_rgbd as cuda
+
+        if ids is None:
+            ctx.save_for_backward(xy, conics, features, opacity, slopes)
+            return xy.new_zeros(h, w, 4), xy.new_zeros(h, w), xy.new_zeros(h, w)
+        image, trans, last, second = cuda.surface_forward(
+            h, w, ids, bins, xy, conics, features, opacity, slopes, moments
+        )
+        ctx.save_for_backward(ids, bins, xy, conics, features, opacity, trans, last, slopes)
+        return image, 1 - trans, second
+
+    @staticmethod
+    def backward(ctx, grad_image, grad_alpha, grad_second):
+        import _splatslam_rgbd as cuda
+
+        tensors = ctx.saved_tensors
+        if len(tensors) == 5:
+            gradients = tuple(map(torch.zeros_like, tensors))
+        else:
+            gradients = cuda.surface_backward(
+                *tensors[:-1], grad_image, grad_alpha, tensors[-1], grad_second
+            )
+        return *gradients, None, None, None, None, None
+
+
+def render_channels(
+    xy,
+    sort_depth,
+    radii,
+    conics,
+    hits,
+    features,
+    opacity,
+    height,
+    width,
+    *,
+    mapping,
+    geometry=None,
+    slopes=None,
+    moments=False,
+):
+    """Keep appearance and geometry in one pass unless opacity is learned separately."""
+    base = rasterize_map if mapping else rasterize
+    args = xy, sort_depth, radii, conics, hits, features
+    depth_opacity = opacity if geometry is None else geometry
+    if slopes is not None or moments:
+        ids, bins = _bins(xy, sort_depth, radii, hits, height, width, conics, depth_opacity)
+        image, alpha, second = _SurfaceRaster.apply(
+            xy.contiguous(),
+            conics.contiguous(),
+            features.contiguous(),
+            depth_opacity.contiguous(),
+            torch.zeros_like(xy) if slopes is None else slopes.contiguous(),
+            ids,
+            bins,
+            height,
+            width,
+            moments,
+        )
+    else:
+        image, alpha = base(*args, depth_opacity, height, width)
+        second = None
+    color_alpha = alpha
+    if geometry is not None:
+        appearance, color_alpha = base(*args, opacity, height, width)
+        image = torch.cat((appearance[..., :3], image[..., 3:]), dim=-1)
+    return image, alpha, second, color_alpha

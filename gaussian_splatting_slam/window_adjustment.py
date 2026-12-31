@@ -95,6 +95,59 @@ class LocalPose:
         self.pose[:3] = c2w * self.axes
         self.rotation = c2w.new_zeros(3, requires_grad=True)
         self.translation = c2w.new_zeros(3, requires_grad=True)
+        self.anchor = self.log_depth = None
+
+    def attach_landmarks(self, views, poses):
+        """Keep only links whose original keyframe is still in the active window."""
+        index, observations, refine = self.sample["landmarks"]
+        if index not in views:
+            return
+        self.anchor = views[index]
+        self.anchor_pose = poses.get(index)
+        data = self.pose.new_tensor(observations)
+        self.xyz, self.uv = data[:, :3], data[:, 3:]
+        self.k = self.pose.new_tensor(self.intrinsics)
+        if refine:
+            self.log_depth = data.new_zeros(len(data), requires_grad=True)
+            self.x, self.y = self.uv.round().long().unbind(1)
+
+    def landmark_loss(self, z, alpha=None):
+        """Reproject fixed source rays, optionally adjusting depths with the rendered map.
+
+        Camera increments are retracted and reset after each gradient step.
+        The first-order transforms below are exact at this zero linearization point.
+        """
+        if self.anchor is None:
+            return z.new_zeros(())
+        source = self.anchor.camera_to_worlds[0] * self.axes
+        points = self.xyz
+        if self.log_depth is not None:
+            # A single pair cannot determine absolute scale. Keep the metric prior
+            # and limit range updates to about five percent along each source ray.
+            offset = 0.05 * torch.tanh(self.log_depth)
+            points = points * offset.exp()[:, None]
+        if self.anchor_pose is not None:
+            ref = self.anchor_pose
+            points = points - torch.linalg.cross(ref.rotation[None], points) - ref.translation
+        world = points @ source[:, :3].T + source[:, 3]
+        camera = (world - self.pose[:3, 3]) @ self.pose[:3, :3]
+        camera = camera + torch.linalg.cross(self.rotation[None], camera) + self.translation
+        expected = camera[:, 2]
+        uv = camera[:, :2] / expected[:, None].clamp_min(0.2) * self.k[:2] + self.k[2:]
+        error2 = (uv - self.uv).square().sum(1)
+        # Bounded influence at a 3-pixel PnP scale. Detach visibility to prevent
+        # the optimizer from hiding points instead of refining pose and depth.
+        visible = expected.detach() > 0.2
+        loss = 0.002 * (visible * error2 / (9 + error2)).mean()
+        if self.log_depth is not None:
+            coverage = alpha[self.y, self.x]
+            rendered = z[self.y, self.x] / coverage.clamp_min(0.5)
+            residual = (rendered - expected) / expected.detach().clamp_min(0.2)
+            supported = visible & (coverage.detach() >= 0.8) & (error2.detach() <= 9)
+            error2 = residual.square()
+            loss = loss + 0.001 * (supported * error2 / (0.0025 + error2)).mean()
+            loss = loss + 0.2 * offset.square().mean()
+        return loss
 
     @property
     def intrinsics(self):
@@ -152,6 +205,15 @@ class WindowAdjustment:
                 self.exposures[index] = sample["exposure"]
         groups = []
         if self.poses:
+            views = {sample["frame_index"]: view for view, sample in window}
+            depths = []
+            for pose in self.poses.values():
+                if "landmarks" in pose.sample:
+                    pose.attach_landmarks(views, self.poses)
+                    if pose.log_depth is not None:
+                        depths.append(pose.log_depth)
+            if depths:
+                groups.append(dict(params=depths, lr=0.04))
             groups.extend(
                 [
                     dict(params=[p.rotation for p in self.poses.values()], lr=0.0015),

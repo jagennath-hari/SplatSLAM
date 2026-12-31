@@ -1,11 +1,13 @@
 """Single-pass, degree-zero RGB-D rendering for joint map and keyframe updates."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 from gsplat.project_gaussians import project_gaussians
 
 from .raster_tracking import _ProjectionGrad
-from .tracking_raster import constants, pinhole, projection, rasterize_map
+from .tracking_raster import constants, pinhole, projection, render_channels
 
 
 class _JointProjection(torch.autograd.Function):
@@ -34,7 +36,7 @@ class _JointProjection(torch.autograd.Function):
         return gxy, gz, gq, rotation, translation, None, None, None, None, None
 
 
-def render_joint(model, view, pose, near_plane, *, packed=False):
+def render_joint(model, view, pose, near_plane, *, packed=False, moments=False):
     """Return RGB and axial depth, or packed RGBZ and opacity for normalized supervision."""
     if pose is None:
         camera = view.camera_to_worlds[0]
@@ -45,11 +47,13 @@ def render_joint(model, view, pose, near_plane, *, packed=False):
     xyz = model.means - c2w[:3, 3]
     basis = torch.eye(4, device=xyz.device, dtype=xyz.dtype)
     basis[:3, :3] = c2w[:3, :3].T
+    scales = model.scales.exp()
+    quats = F.normalize(model.quats)
     xy, z, radii, conics, hits, cov = project_gaussians(
         xyz,
-        model.scales.exp(),
+        scales,
         1,
-        F.normalize(model.quats),
+        quats,
         basis[:3],
         projection(fx, fy, height, width, xyz.device) @ basis,
         fx,
@@ -84,9 +88,36 @@ def render_joint(model, view, pose, near_plane, *, packed=False):
     # SH degree zero is independent of the viewing direction.
     rgb = (model.features_dc * 0.28209479177387814 + 0.5).clamp_min(0)
     features = torch.cat((rgb, z[:, None]), dim=1)
-    image, alpha = rasterize_map(
-        xy, z, radii, conics, hits, features, model.opacities.sigmoid(), height, width
+    slopes = None
+    if "ray" in os.getenv("SPLAT_EXPERIMENTS", "").split(","):
+        from .ray_surface import ray_slopes
+
+        slopes = ray_slopes(
+            xy,
+            quats,
+            scales,
+            basis[:3, :3],
+            (fx, fy, cx, cy),
+            rotation=pose.rotation if pose is not None else None,
+        )
+    geometry = getattr(model, "geometry_logits", None)
+    image, alpha, second, _ = render_channels(
+        xy,
+        z,
+        radii,
+        conics,
+        hits,
+        features,
+        model.opacities.sigmoid(),
+        height,
+        width,
+        mapping=True,
+        geometry=None if geometry is None else geometry.sigmoid(),
+        slopes=slopes,
+        moments=moments,
     )
+    if moments:
+        return image, alpha, second
     if packed:
         return image, alpha
     return image[..., :3], image[..., 3:4]

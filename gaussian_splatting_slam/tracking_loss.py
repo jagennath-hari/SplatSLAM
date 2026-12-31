@@ -1,6 +1,7 @@
 """Full-resolution RGB-D pose objective following MonoGS's TUM settings."""
 
 from functools import lru_cache
+import os
 
 import torch
 import torch.nn.functional as F
@@ -37,6 +38,7 @@ class TrackingLoss:
 
     @torch.no_grad()
     def __init__(self, batch):
+        self.uncertain = "uncertain" in os.getenv("SPLAT_EXPERIMENTS", "").split(",")
         self.rgb = batch["image"].float() / 255
         self.photo_mask = _photo_mask(self.rgb)
         depth = batch["depth_image"][..., 0]
@@ -50,5 +52,11 @@ class TrackingLoss:
         photo = (rgb - self.rgb).abs().mean(dim=-1) * self.photo_mask * alpha.detach()
         covered = self.valid_depth & (alpha > 0.95)
         geometry = (z - self.depth).abs() * covered
+        if self.uncertain:
+            from .uncertainty import reliability
+
+            weights = reliability(photo, geometry, self.depth, alpha, covered)
+            photo = photo * weights
+            geometry = geometry * weights
         # Both means use the entire image, independently of mask cardinality.
         return 0.9 * photo.mean() + 0.1 * geometry.mean(), covered.float().mean()

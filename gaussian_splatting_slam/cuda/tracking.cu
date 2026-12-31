@@ -66,9 +66,18 @@ __device__ __forceinline__ int2 range_for_tile(Scene s) {
     return r;
 }
 
-template<bool count_touches, bool evidence = false>
+// The surface path interpolates inverse depth over a splat footprint.
+// dx,dy point from the pixel to the Gaussian center. Clamp near grazing
+// angles to avoid crossing the tangent plane's horizon.
+__device__ __forceinline__ float surface_ratio(float2 slope, float dx, float dy) {
+    return 1.f / fminf(1.25f, fmaxf(0.75f, 1.f - slope.x*dx - slope.y*dy));
+}
+
+template<bool count_touches, bool evidence = false, bool surface = false>
 __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last, int *touches,
-                          float *mass) {
+                          float *mass, const float2 *slopes=nullptr, float *second=nullptr) {
+    __shared__ float2 plane[surface ? threads : 1];
+    float moment = 0.f;
     __shared__ Batch batch;
     const int lane = threadIdx.x;
     const int x = blockIdx.x * side + lane % side;
@@ -83,7 +92,10 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
     for (int base = r.x; base < r.y; ) {
         if (!__syncthreads_count(!done)) break;
         const int count = min(threads, r.y - base);
-        if (lane < count) batch.load(s, lane, base + lane);
+        if (lane < count) {
+            batch.load(s, lane, base + lane);
+            if (surface) plane[lane] = slopes[batch.id[lane]];
+        }
         __syncthreads();
         if (!done) {
             for (int j = 0; j < count; ++j) {
@@ -102,7 +114,10 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
                 v.x += weight * f.x;
                 v.y += weight * f.y;
                 v.z += weight * f.z;
-                v.w += weight * f.w;
+                float z = f.w;
+                if (surface) z *= surface_ratio(plane[j], p.x - x, p.y - y);
+                v.w += weight * z;
+                if (surface && second) moment += weight * z * z;
                 t = next;
                 idx = base + j;  // inclusive last accepted contribution
             }
@@ -112,6 +127,7 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
     if (inside) {
         const int i = y * w + x;
         image[i] = v;
+        if (surface && second) second[i] = moment;
         trans[i] = t;
         last[i] = idx;
     }
@@ -123,12 +139,14 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-template<bool mapping>
+template<bool mapping, bool surface = false>
 __global__ void composite_vjp(
     Scene s, int h, int w, const float *trans, const int *last,
     const float4 *grad_image, const float *grad_alpha,
-    float2 *dxy, float3 *dconic, float4 *dfeature, float *dopacity
+    float2 *dxy, float3 *dconic, float4 *dfeature, float *dopacity,
+    const float2 *slopes=nullptr, float2 *dslopes=nullptr, const float *grad_second=nullptr
 ) {
+    __shared__ float2 plane[surface ? threads : 1];
     __shared__ Batch batch;
     const int lane = threadIdx.x;
     const int x = blockIdx.x * side + lane % side;
@@ -138,6 +156,7 @@ __global__ void composite_vjp(
     const int i = inside ? y * w + x : 0;
     const int idx = inside ? last[i] : -1;
     const float4 v = grad_image[i];
+    const float vm = surface && grad_second ? grad_second[i] : 0.f;
     float t = trans[i];
     // Dot the suffix of the composited features with the upstream gradient.
     // This scalar suffices to differentiate all four channels, including
@@ -151,7 +170,10 @@ __global__ void composite_vjp(
     for (int end = r.y; end > r.x; ) {
         const int count = min(threads, end - r.x);
         __syncthreads();
-        if (lane < count) batch.load(s, lane, end - 1 - lane);
+        if (lane < count) {
+            batch.load(s, lane, end - 1 - lane);
+            if (surface) plane[lane] = slopes[batch.id[lane]];
+        }
         __syncthreads();
         for (int j = max(0, end - 1 - warp_last); j < count; ++j) {
             const float3 p = batch.center[j];
@@ -161,14 +183,23 @@ __global__ void composite_vjp(
             const bool active = idx >= end - 1 - j && raw >= cutoff;
             if (!__any_sync(mask, active)) continue;
 
-            float ds = 0.f, weight = 0.f;
+            float ds = 0.f, weight = 0.f, depth_grad = 0.f, tilt = 0.f;
+            const float2 slope = surface ? plane[j] : make_float2(0.f,0.f);
             if (active) {
                 const float a = fminf(cap, raw);
                 const float inv = 1.f / (1.f - a);
                 t *= inv;
                 const float4 f = batch.feature[j];
-                const float dot = f.x * v.x + f.y * v.y + f.z * v.z + f.w * v.w;
+                const float scale = surface ? surface_ratio(slope, dx, dy) : 1.f;
+                const float z = f.w * scale;
+                float dot = f.x * v.x + f.y * v.y + f.z * v.z + z * v.w;
+                if (surface) dot += vm * z * z;
                 weight = a * t;
+                if (surface) {
+                    depth_grad = weight * (v.w + 2.f * z * vm) * scale;
+                    const float offset = slope.x * dx + slope.y * dy;
+                    if (fabsf(offset) < .25f) tilt = depth_grad * z;
+                }
                 // Clipped opacity is locally constant. The RGBZ features
                 // still contribute gradients even for an opaque splat.
                 if (raw < cap) ds = -raw * (t * dot - suffix * inv);
@@ -176,12 +207,14 @@ __global__ void composite_vjp(
             }
 
             // All lanes process the same Gaussian. Reduce before atomics.
-            const float gx = warp_sum(ds * (c.x * dx + c.y * dy));
-            const float gy = warp_sum(ds * (c.y * dx + c.z * dy));
+            const float gx = warp_sum(ds * (c.x * dx + c.y * dy) + tilt * slope.x);
+            const float gy = warp_sum(ds * (c.y * dx + c.z * dy) + tilt * slope.y);
             const float xx = warp_sum(0.5f * ds * dx * dx);
             const float xy = warp_sum(ds * dx * dy);
             const float yy = warp_sum(0.5f * ds * dy * dy);
-            const float dz = warp_sum(weight * v.w);
+            const float dz = warp_sum(surface ? depth_grad : weight * v.w);
+            const float du = surface ? warp_sum(tilt * dx) : 0.f;
+            const float dv = surface ? warp_sum(tilt * dy) : 0.f;
             float dr = 0.f, dg = 0.f, db = 0.f, dop = 0.f;
             if (mapping) {
                 dr = warp_sum(weight * v.x);
@@ -202,6 +235,10 @@ __global__ void composite_vjp(
                 atomicAdd(&dconic[g].y, xy);
                 atomicAdd(&dconic[g].z, yy);
                 atomicAdd(&dfeature[g].w, dz);
+                if (surface) {
+                    atomicAdd(&dslopes[g].x, du);
+                    atomicAdd(&dslopes[g].y, dv);
+                }
                 if (mapping) {
                     atomicAdd(&dfeature[g].x, dr);
                     atomicAdd(&dfeature[g].y, dg);
@@ -335,15 +372,31 @@ Scene scene(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins, const T
             opacity.data_ptr<float>(), static_cast<int>(n), static_cast<int>(ids.numel())};
 }
 
+const float2 *slope_data(const Tensor &slopes, const Tensor &xy) {
+    check(slopes,xy,at::kFloat,8);
+    TORCH_CHECK(slopes.sizes() == xy.sizes(), "Expected one inverse-depth slope per center");
+    return reinterpret_cast<const float2 *>(slopes.data_ptr<float>());
+}
+
 std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
                             const Tensor &xy, const Tensor &conics, const Tensor &features,
-                            const Tensor &opacity, bool visibility, bool evidence = false) {
+                            const Tensor &opacity, bool visibility, bool evidence = false,
+                            const Tensor &slopes = Tensor(), bool moments = false) {
     auto s = scene(h, w, ids, bins, xy, conics, features, opacity);
     c10::cuda::CUDAGuard guard(xy.device());
     auto img = at::empty({h, w, 4}, xy.options());
     auto trans = at::empty({h, w}, xy.options());
     auto last = at::empty({h, w}, ids.options());
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
+    if (slopes.defined()) {
+        auto second = moments ? at::empty_like(trans) : at::empty({0}, xy.options());
+        composite<false,false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
+            last.data_ptr<int>(),nullptr,nullptr,slope_data(slopes,xy),
+            moments ? second.data_ptr<float>() : nullptr);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {img, trans, last, second};
+    }
     if (visibility) {
         auto touched = at::zeros({s.points}, ids.options());
         composite<true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
@@ -481,11 +534,11 @@ std::vector<Tensor> features(int64_t h, int64_t w, const Tensor &ids, const Tens
     return {sums, weights};
 }
 
-template<bool mapping>
+template<bool mapping, bool surface=false>
 std::vector<Tensor> backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
-    Tensor grad_image, Tensor grad_alpha
+    Tensor grad_image, Tensor grad_alpha, const Tensor &slopes=Tensor(), Tensor grad_second=Tensor()
 ) {
     TORCH_CHECK(trans.dim() == 2, "Expected HxW transmittance");
     const auto h = trans.size(0), w = trans.size(1);
@@ -506,16 +559,35 @@ std::vector<Tensor> backward(
     auto df = at::zeros_like(features);
     auto dop = mapping ? at::zeros_like(opacity) : Tensor();
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
-    composite_vjp<mapping><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    auto ds = surface ? at::zeros_like(xy) : Tensor();
+    if (surface && grad_second.numel()) {
+        grad_second = grad_second.contiguous();
+        check(grad_second,xy,at::kFloat);
+        TORCH_CHECK(grad_second.sizes() == trans.sizes(), "Expected HxW second moment gradient");
+    }
+    composite_vjp<mapping,surface><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, trans.data_ptr<float>(), last.data_ptr<int>(),
         reinterpret_cast<const float4 *>(grad_image.data_ptr<float>()), grad_alpha.data_ptr<float>(),
         reinterpret_cast<float2 *>(dxy.data_ptr<float>()),
         reinterpret_cast<float3 *>(dc.data_ptr<float>()),
         reinterpret_cast<float4 *>(df.data_ptr<float>()),
-        mapping ? dop.data_ptr<float>() : nullptr);
+        mapping ? dop.data_ptr<float>() : nullptr,
+        surface ? slope_data(slopes,xy) : nullptr,
+        surface ? reinterpret_cast<float2 *>(ds.data_ptr<float>()) : nullptr,
+        surface && grad_second.numel() ? grad_second.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (surface) return {dxy, dc, df, dop, ds};
     if (mapping) return {dxy, dc, df, dop};
     return {dxy, dc, df};
+}
+
+template<bool mapping>
+std::vector<Tensor> standard_backward(
+    const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
+    const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
+    const Tensor &grad_image, const Tensor &grad_alpha
+) {
+    return backward<mapping>(ids,bins,xy,conics,features,opacity,trans,last,grad_image,grad_alpha);
 }
 
 // q = normalize([1, delta[:3]/2]). The map's quaternions are unit wxyz.
@@ -813,8 +885,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
         return forward(h,w,ids,bins,xy,conics,features,opacity,true)[0];
     });
-    m.def("backward", &backward<false>);
-    m.def("mapping_backward", &backward<true>);
+    m.def("surface_forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity,
+          const Tensor &slopes,bool moments) {
+        return forward(h,w,ids,bins,xy,conics,features,opacity,false,false,slopes,moments);
+    });
+    m.def("surface_backward", &backward<true,true>);
+    m.def("backward", &standard_backward<false>);
+    m.def("mapping_backward", &standard_backward<true>);
     m.def("pose_forward", &pose_forward);
     m.def("pose_backward", &pose_backward);
 }

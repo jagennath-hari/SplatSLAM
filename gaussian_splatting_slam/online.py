@@ -10,7 +10,7 @@ import torch
 from nerfstudio.data.scene_box import SceneBox
 from nerfstudio.models.splatfacto import RGB2SH
 
-from . import map_policy
+from . import map_policy, opacity
 from .joint_raster import render_joint
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
@@ -148,7 +148,7 @@ class OnlineMapper:
         self.experiments = (
             set(os.getenv("SPLAT_EXPERIMENTS", "").split(",")) if rgbd_preset else set()
         )
-        self.normalize_depth = bool(self.experiments & {"normalized", "fused"})
+        self.normalize_depth = bool(self.experiments & {"normalized", "fused", "dual"})
         self.fused_adam = True if "fused-adam" in self.experiments else None
         self.contribution = None
         self.adjustment = None
@@ -199,6 +199,8 @@ class OnlineMapper:
             groups.append(dict(name=name, params=[param], lr=cfg.lr, eps=cfg.eps))
             if self.keyframe_mode and name == "scales":
                 groups[-1]["lr"] = 0.006
+        if "dual" in self.experiments:
+            opacity.enable_geometry(self.model, groups)
         self.optimizer = torch.optim.Adam(groups, fused=self.fused_adam)
 
     @torch.no_grad()
@@ -291,6 +293,7 @@ class OnlineMapper:
                     self.scheduled_pruning,
                     native=self.rgbd_preset,
                     conservative="prune" in self.experiments,
+                    transmit="transmit" in self.experiments,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
@@ -334,6 +337,15 @@ class OnlineMapper:
             self.contribution = torch.cat((self.contribution[keep], self.contribution.new_zeros(n)))
         if self.density is not None:
             self.density.resize(keep, n, self.step)
+        if self.experiments & {"dual", "transmit"}:
+            opacity.prepare_resize(
+                self.model,
+                self.optimizer,
+                additions,
+                parents,
+                split_count,
+                "transmit" in self.experiments,
+            )
         resize_map(self.model, self.optimizer, keep, additions)
 
     def _visibility(self, camera, batch):
@@ -476,32 +488,46 @@ class OnlineMapper:
         raw_z = outputs["depth"] * outputs["depth_alpha"]
         return rgbd_losses(outputs["rgb"], raw_z, sample)
 
+    def _joint_losses(self, view, sample, pose):
+        if "normal" in self.experiments:
+            from .ray_surface import surface_loss
+
+            image, alpha, second = render_joint(
+                self.model, view, pose, self.near_plane, packed=True, moments=True
+            )
+        else:
+            image, alpha = render_joint(self.model, view, pose, self.near_plane, packed=True)
+        if "uncertain" in self.experiments:
+            from .uncertainty import mapping_losses
+
+            losses = mapping_losses(image, alpha, sample, normalized=self.normalize_depth)
+        elif self.normalize_depth:
+            losses = normalized_losses(image, alpha, sample, fused="fused" in self.experiments)
+        else:
+            losses = rgbd_losses(image[..., :3], image[..., 3:4], sample)
+        if pose is not None and "landmarks" in sample:
+            losses["landmark_loss"] = pose.landmark_loss(image[..., 3], alpha)
+        if "normal" in self.experiments:
+            losses["surface_loss"] = surface_loss(image, alpha, second, sample, view)
+        return losses
+
     def _backward_views(self, views, *, bootstrap=False):
         # Accumulate the sum of view gradients with one render graph live at
         # a time. The shape regularizer applies once per optimizer step.
-        photo = geometry = 0
+        photo = geometry = total = 0
         for count, (view, sample) in enumerate(views, 1):
             depth_xy = None
             if self.rgbd_preset:
                 pose = self.adjustment.poses.get(sample["frame_index"]) if self.adjustment else None
-                if self.normalize_depth:
-                    image, alpha = render_joint(
-                        self.model, view, pose, self.near_plane, packed=True
-                    )
-                    losses = normalized_losses(
-                        image, alpha, sample, fused="fused" in self.experiments
-                    )
-                    del image, alpha
-                else:
-                    rgb, z = render_joint(self.model, view, pose, self.near_plane)
-                    losses = rgbd_losses(rgb, z, sample)
-                    del rgb, z
+                losses = self._joint_losses(view, sample, pose)
             else:
                 outputs = self.model(view)
                 losses = self._rgbd_losses(outputs, sample)
                 depth_xy = outputs.get("depth_xy")
                 del outputs
-            sum(losses.values()).backward()
+            loss = sum(losses.values())
+            loss.backward()
+            total = total + loss.detach()
             if self.density is not None:
                 self.density.observe(
                     self.model, self.step + 1, *sample["image"].shape[:2], depth_xy
@@ -517,9 +543,11 @@ class OnlineMapper:
                 penalty = shape_penalty(scales)
             else:
                 penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
-        if not torch.isfinite(photo + geometry + penalty):
+        if "dual" in self.experiments:
+            penalty = penalty + opacity.consistency(self.model)
+        if not torch.isfinite(total + penalty):
             raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
-        if not bootstrap:
+        if not bootstrap or "dual" in self.experiments:
             penalty.backward()
         return dict(main_loss=photo / count, depth_loss=geometry / count), count
 
