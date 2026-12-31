@@ -7,20 +7,21 @@ from scipy.spatial.transform import Rotation
 from .raster_tracking import FrozenMap, camera_increment
 from .tracking_loss import apply_exposure
 from .tracking_raster import pinhole
+from .view_cache import cached_view_value
+
+
+def _prepare_targets(image, depth):
+    valid = torch.isfinite(depth) & (depth > 0.01)
+    if not valid.any():
+        raise ValueError("Mapping requires valid predicted depth")
+    target = image.float() / 255
+    return target, target.sum(-1, keepdim=True) > 0.01, depth, valid
 
 
 def _observation(sample):
-    """Prepare the targets of a view once while it stays in the active window."""
-    if "observed" not in sample:
-        target = sample["image"].float() / 255
-        depth = sample["depth_image"]
-        valid = torch.isfinite(depth) & (depth > 0.01)
-        if not sample.get("supervised"):
-            if not valid.any():
-                raise ValueError("Mapping requires valid predicted depth")
-            sample["supervised"] = True
-        sample["observed"] = target, target.sum(-1, keepdim=True) > 0.01, depth, valid
-    return sample["observed"]
+    """Keep RGB, depth and both masks tied to the current input tensors."""
+    inputs = (sample["image"], sample["depth_image"])
+    return cached_view_value(sample, "observed", inputs, _prepare_targets)
 
 
 def rgbd_losses(rgb, z, sample):
@@ -38,13 +39,16 @@ class LocalPose:
     def __init__(self, view, sample):
         self.view = view
         self.sample = sample
-        self.intrinsics = pinhole(view)[:4]
         c2w = view.camera_to_worlds[0]
         self.axes = c2w.new_tensor([1, -1, -1, 1])
         self.pose = torch.eye(4, device=c2w.device, dtype=c2w.dtype)
         self.pose[:3] = c2w * self.axes
         self.rotation = c2w.new_zeros(3, requires_grad=True)
         self.translation = c2w.new_zeros(3, requires_grad=True)
+
+    @property
+    def intrinsics(self):
+        return pinhole(self.view)[:4]
 
     def backward(self, model, near_plane):
         # gsplat does not differentiate its view matrix. Re-render only the active
