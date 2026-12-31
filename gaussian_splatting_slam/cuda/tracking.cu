@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
+#include <cfloat>
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -65,8 +66,9 @@ __device__ __forceinline__ int2 range_for_tile(Scene s) {
     return r;
 }
 
-template<bool count_touches>
-__global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last, int *touches) {
+template<bool count_touches, bool evidence = false>
+__global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last, int *touches,
+                          float *mass) {
     __shared__ Batch batch;
     const int lane = threadIdx.x;
     const int x = blockIdx.x * side + lane % side;
@@ -96,6 +98,7 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
                 if (count_touches && next > 0.5f) atomicExch(touches + batch.id[j], 1);
                 const float4 f = batch.feature[j];
                 const float weight = a * t;
+                if (evidence) atomicAdd(mass + batch.id[j], weight);
                 v.x += weight * f.x;
                 v.y += weight * f.y;
                 v.z += weight * f.z;
@@ -217,6 +220,97 @@ void check(const Tensor &x, const Tensor &ref, at::ScalarType dtype, int align =
     TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % align == 0, "Misaligned tracking input");
 }
 
+// Bound the above-cutoff ellipse once per Gaussian. Its axis extents are
+// sqrt(2 log(opacity / cutoff) * diag(inverse(conic))). Keep the original
+// gsplat rectangle for ill-conditioned projections and never extend its support.
+__global__ void ellipse_boxes(int n, int h, int w, const float2 *xy, const int *radii,
+    const int *hits, const float3 *conics, const float *opacity, int4 *boxes, int64_t *counts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    counts[i] = 0;
+    if (hits[i] <= 0 || opacity[i] < cutoff) return;
+    const float2 p = xy[i];
+    const float3 q = conics[i];
+    const float r = radii[i] / float(side);
+    int x0 = max(0, int(p.x / side - r)), y0 = max(0, int(p.y / side - r));
+    int x1 = min((w - 1) / side + 1, int(p.x / side + r + 1.f));
+    int y1 = min((h - 1) / side + 1, int(p.y / side + r + 1.f));
+    // Round outwards, including when diagonal and off-diagonal terms cancel.
+    constexpr float guard = 64.f * FLT_EPSILON;
+    const float det = (1.f - guard) * (q.x * q.z) - q.y * q.y;
+    if (q.x > 0.f && q.z > 0.f && det > 0.f && isfinite(det)) {
+        const float scale = (2.f * __logf(opacity[i] / cutoff) + guard) / det;
+        const float ex = sqrtf(scale * q.z) + guard * (1.f + fabsf(p.x));
+        const float ey = sqrtf(scale * q.x) + guard * (1.f + fabsf(p.y));
+        // Pixel centers are integer coordinates. Ceil the low endpoint before
+        // assigning its tile to avoid counting a row with no reachable pixels.
+        x0 = max(x0, int(ceilf(fmaxf(0.f, p.x - ex)) / side));
+        y0 = max(y0, int(ceilf(fmaxf(0.f, p.y - ey)) / side));
+        x1 = min(x1, int(fminf(float(w), p.x + ex) / side) + 1);
+        y1 = min(y1, int(fminf(float(h), p.y + ey) / side) + 1);
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    boxes[i] = {x0, y0, x1, y1};
+    counts[i] = (x1 - x0) * (y1 - y0);
+}
+
+// Prefix sums preserve the original Gaussian order for equal-depth keys.
+__global__ void emit_boxes(int n, int nx, const float *depth, const int4 *boxes,
+    const int64_t *offsets, int64_t *keys, int *ids) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int64_t cursor = i ? offsets[i - 1] : 0;
+    if (cursor == offsets[i]) return;
+    const int4 box = boxes[i];
+    for (int y = box.y; y < box.w; ++y) {
+        for (int x = box.x; x < box.z; ++x) {
+            keys[cursor] = (int64_t(y * nx + x) << 32) | __float_as_uint(depth[i]);
+            ids[cursor++] = i;
+        }
+    }
+}
+
+std::vector<Tensor> filtered_intersections(int64_t h, int64_t w, const Tensor &xy,
+    const Tensor &depth, const Tensor &radii, const Tensor &hits, const Tensor &conics,
+    const Tensor &opacity) {
+    check(xy, xy, at::kFloat, 8);
+    check(depth, xy, at::kFloat);
+    check(radii, xy, at::kInt);
+    check(hits, xy, at::kInt);
+    check(conics, xy, at::kFloat);
+    check(opacity, xy, at::kFloat);
+    const auto n = xy.size(0);
+    TORCH_CHECK(h > 0 && w > 0 && h <= 65535 * side && w <= INT_MAX / h && n <= INT_MAX &&
+                xy.dim() == 2 && xy.size(1) == 2 && depth.numel() == n && radii.numel() == n &&
+                hits.numel() == n && conics.dim() == 2 && conics.size(0) == n &&
+                conics.size(1) == 3 && opacity.numel() == n, "Invalid tile filter inputs");
+    c10::cuda::CUDAGuard guard(xy.device());
+    auto offsets = at::empty({n}, xy.options().dtype(at::kLong));
+    if (!n) return {offsets, hits.flatten()};
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const auto blocks = (n + threads - 1) / threads;
+    const auto centers = reinterpret_cast<const float2 *>(xy.data_ptr<float>());
+    const auto shapes = reinterpret_cast<const float3 *>(conics.data_ptr<float>());
+    auto boxes = at::empty({n, 4}, hits.options());
+    auto rects = reinterpret_cast<int4 *>(boxes.data_ptr<int>());
+    ellipse_boxes<<<blocks, threads, 0, stream>>>(
+        n,h,w,centers,radii.data_ptr<int>(),hits.data_ptr<int>(),shapes,opacity.data_ptr<float>(),
+        rects,offsets.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    offsets = offsets.cumsum(0);
+    const auto count = offsets[n-1].item<int64_t>();
+    TORCH_CHECK(count <= INT_MAX, "Too many Gaussian-tile intersections");
+    auto keys = at::empty({count}, offsets.options());
+    auto ids = at::empty({count}, hits.options());
+    if (count) {
+        emit_boxes<<<blocks, threads, 0, stream>>>(
+            n,(w - 1) / side + 1,depth.data_ptr<float>(),rects,offsets.data_ptr<int64_t>(),
+            keys.data_ptr<int64_t>(),ids.data_ptr<int>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {keys, ids};
+}
+
 Scene scene(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins, const Tensor &xy,
             const Tensor &conics, const Tensor &features, const Tensor &opacity) {
     check(xy, xy, at::kFloat, 8);
@@ -243,7 +337,7 @@ Scene scene(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins, const T
 
 std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
                             const Tensor &xy, const Tensor &conics, const Tensor &features,
-                            const Tensor &opacity, bool visibility) {
+                            const Tensor &opacity, bool visibility, bool evidence = false) {
     auto s = scene(h, w, ids, bins, xy, conics, features, opacity);
     c10::cuda::CUDAGuard guard(xy.device());
     auto img = at::empty({h, w, 4}, xy.options());
@@ -254,13 +348,21 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
         auto touched = at::zeros({s.points}, ids.options());
         composite<true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
             s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
-            last.data_ptr<int>(),touched.data_ptr<int>());
+            last.data_ptr<int>(),touched.data_ptr<int>(),nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {touched};
     }
+    if (evidence) {
+        auto mass = at::zeros({s.points}, xy.options());
+        composite<false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
+            last.data_ptr<int>(),nullptr,mass.data_ptr<float>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {img, trans, mass};
+    }
     composite<false><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, reinterpret_cast<float4 *>(img.data_ptr<float>()),
-        trans.data_ptr<float>(), last.data_ptr<int>(), nullptr);
+        trans.data_ptr<float>(), last.data_ptr<int>(), nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {img, trans, last};
 }
@@ -615,6 +717,11 @@ Tensor projection_backward(const Tensor &xyz, const Tensor &cov, const Tensor &r
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("filtered_intersections", &filtered_intersections);
+    m.def("evidence", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward(h,w,ids,bins,xy,conics,features,opacity,false,true);
+    });
     m.def("features", &features);
     m.def("projection_backward", &projection_backward);
     m.def("forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,

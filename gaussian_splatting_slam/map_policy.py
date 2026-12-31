@@ -1,0 +1,93 @@
+"""Opt-in map growth and retention experiments for predicted RGB-D keyframes."""
+
+import torch
+
+
+def sample_pixels(valid, depth, evidence=None, anchors=None):
+    """Prefer uncovered pixels while preserving a uniform sample of surface detail."""
+    budget = int(valid.sum()) // 128
+    priority = None
+    if evidence is not None:
+        alpha, rendered, _ = evidence
+        tolerance = 0.05 + 0.08 * depth
+        # A confident occluder should not seed a second surface behind it.
+        covered = alpha >= 0.85
+        valid = valid & (~covered | (depth <= rendered + tolerance))
+        priority = (~covered | (depth + tolerance < rendered)).flatten()
+
+    width = depth.shape[1]
+    mask = valid.flatten()
+    chosen = None
+    if anchors is not None and budget >= 4:
+        x, y = anchors.unbind(1)
+        inside = (x >= 0) & (x < width) & (y >= 0) & (y < depth.shape[0])
+        ids = torch.unique((y * width + x)[inside])
+        ids = ids[mask[ids]]
+        chosen = ids[torch.randperm(len(ids), device=ids.device)[: budget // 4]]
+        mask = mask.clone()
+        mask[chosen] = False
+        budget -= len(chosen)
+    ids = torch.where(mask)[0]
+    ids = ids[torch.randperm(len(ids), device=ids.device)]
+    if priority is not None:
+        # Reserve up to half the remaining budget for holes. When they are
+        # scarce, spend the rest on detail instead of starving later keyframes.
+        holes = ids[priority[ids]]
+        fill = holes[: min(budget // 2, len(holes) // 32)]
+        priority.zero_()
+        priority[fill] = True
+        # Only the first budget rows can be needed to complete the sample.
+        pool = ids[:budget]
+        ids = torch.cat((fill, pool[~priority[pool]]))
+    ids = ids[:budget]
+    if chosen is not None:
+        ids = torch.cat((chosen, ids))
+    return ids // width, ids % width
+
+
+def new_voxels(existing, candidates):
+    """Reject occupied 1 cm cells and keep the first candidate in each new cell."""
+    # Pack three signed 21-bit cell coordinates. The map stays near the origin
+    # (10 km in each direction). Existing rows precede candidates in a stable sort.
+    points = torch.cat((existing, candidates))
+    x, y, z = (points * 100).floor().long().unbind(1)
+    bits = (1 << 21) - 1
+    keys = ((x & bits) << 42) | ((y & bits) << 21) | (z & bits)
+    ordered, permutation = keys.sort(stable=True)
+    first = torch.ones_like(keys, dtype=torch.bool)
+    first[permutation[1:]] = ordered[1:] != ordered[:-1]
+    return first[len(existing) :]
+
+
+def observe_keyframe(support, conflicts, contribution, mass, consistent, contradiction):
+    """Update once per input keyframe, never on replay. Occlusion carries no evidence."""
+    visible = mass >= 0.25  # summed alpha times incoming transmittance, in pixels
+    agree = visible & consistent
+    reject = visible & contradiction
+    support.add_(agree.int()).sub_(reject.int()).clamp_(0, 8)
+    conflicts.add_(reject.int()).sub_(agree.int()).clamp_(0, 8)
+    # Saturate footprint area so one large splat cannot dominate the retention score.
+    value = mass / (mass + 4.0)
+    contribution.copy_(torch.where(visible, 0.75 * contribution + 0.25 * value, contribution))
+
+
+def retention_score(opacity, support, conflicts, contribution):
+    """Protect repeat contributors and demote contradicted geometry at capacity."""
+    reliability = ((support - conflicts) / 4).clamp(-1, 1)
+    return opacity * (1 + 0.5 * reliability + 0.25 * contribution)
+
+
+@torch.no_grad()
+def freeze_geometry(optimizer, frozen):
+    """Stop Adam moving stable geometry, including motion from its first moment."""
+    mask = frozen[:, None]
+    for group in optimizer.param_groups:
+        if group["name"] not in ("means", "scales", "quats"):
+            continue
+        (parameter,) = group["params"]
+        if parameter.grad is None:
+            continue
+        parameter.grad.masked_fill_(mask, 0)
+        state = optimizer.state.get(parameter)
+        if state:
+            state["exp_avg"].masked_fill_(mask, 0)

@@ -1,6 +1,7 @@
 """Fused RGB and metric-depth compositing for camera tracking and joint mapping."""
 
 import math
+import os
 from functools import lru_cache
 
 import torch
@@ -35,22 +36,35 @@ def projection(fx, fy, height, width, device):
     return projection_matrix(0.001, 1000, *fov, device)
 
 
-def _bins(xy, sort_depth, radii, hits, height, width):
+def _filter_tiles():
+    return "tiles" in os.getenv("SPLAT_EXPERIMENTS", "").split(",")
+
+
+def _bins(xy, sort_depth, radii, hits, height, width, conics=None, opacity=None):
     nx, ny = (width + 15) // 16, (height + 15) // 16
-    count, offsets = compute_cumulative_intersects(hits) if len(hits) else (0, None)
-    if count:
+    if opacity is not None and _filter_tiles():
+        import _splatslam_rgbd as cuda
+
+        keys, ids = cuda.filtered_intersections(
+            height, width, xy, sort_depth, radii, hits, conics, opacity
+        )
+        if not keys.numel():
+            return None, None
+    else:
+        count, offsets = compute_cumulative_intersects(hits) if len(hits) else (0, None)
+        if not count:
+            return None, None
         keys, ids = map_gaussian_to_intersects(
             len(xy), count, xy, sort_depth, radii, offsets, (nx, ny, 1)
         )
-        keys, permutation = torch.sort(keys.view(-1), stable=True)
-        ids = ids.view(-1).gather(0, permutation)
-        # Index ALL image tiles, including empty tiles and a singleton at
-        # the end. The high 32 bits of each key contain the tile index.
-        edges = torch.arange(nx * ny + 1, device=xy.device, dtype=torch.int64) << 32
-        bounds = torch.searchsorted(keys, edges, out_int32=True)
-        bins = torch.stack((bounds[:-1], bounds[1:]), dim=1)
-        return ids, bins
-    return None, None
+    keys, permutation = torch.sort(keys.view(-1), stable=True)
+    ids = ids.view(-1).gather(0, permutation)
+    # Index ALL image tiles, including empty tiles and a singleton at
+    # the end. The high 32 bits of each key contain the tile index.
+    edges = torch.arange(nx * ny + 1, device=xy.device, dtype=torch.int64) << 32
+    bounds = torch.searchsorted(keys, edges, out_int32=True)
+    bins = torch.stack((bounds[:-1], bounds[1:]), dim=1)
+    return ids, bins
 
 
 def _project_tiles(model, camera, near_plane):
@@ -78,8 +92,26 @@ def _project_tiles(model, camera, near_plane):
         ((w + 15) // 16, (h + 15) // 16, 1),
         clip_thresh=near_plane,
     )
-    ids, bins = _bins(xy, z, radii, hits, h, w)
+    opacity = model.opacities.sigmoid() if _filter_tiles() else None
+    ids, bins = _bins(xy, z, radii, hits, h, w, conics, opacity)
     return h, w, ids, bins, xy, z, conics
+
+
+@torch.no_grad()
+def raster_evidence(model, camera, near_plane):
+    """Return keyframe alpha, normalized axial depth and per-Gaussian visible mass."""
+    import _splatslam_rgbd as cuda
+
+    h, w, ids, bins, xy, z, conics = _project_tiles(model, camera, near_plane)
+    if ids is None:
+        return xy.new_zeros(h, w), xy.new_zeros(h, w), xy.new_zeros(len(xy))
+    features = xy.new_zeros(len(xy), 4)
+    features[:, 3] = z.view(-1)
+    image, trans, mass = cuda.evidence(
+        h, w, ids, bins, xy, conics, features, model.opacities.sigmoid()
+    )
+    alpha = 1 - trans
+    return alpha, image[..., 3] / alpha.clamp_min(1e-5), mass
 
 
 @torch.no_grad()
@@ -120,7 +152,7 @@ class _TrackingRaster(torch.autograd.Function):
         ctx.mapping = mapping
         import _splatslam_rgbd as cuda
 
-        ids, bins = _bins(xy, sort_depth, radii, hits, height, width)
+        ids, bins = _bins(xy, sort_depth, radii, hits, height, width, conics, opacity)
         if ids is not None:
             image, transmittance, last = cuda.forward(
                 height, width, ids, bins, xy, conics, features, opacity

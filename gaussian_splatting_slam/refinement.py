@@ -6,6 +6,7 @@ import torch
 from gsplat._torch_impl import quat_to_rotmat
 from scipy.spatial import cKDTree
 
+from .map_policy import retention_score
 from .tracking_raster import constants
 
 
@@ -25,8 +26,9 @@ def adaptive_scales(points, depth, grid_scales):
 class DensityControl:
     """Collect per-Gaussian screen gradients over the actual mapping views."""
 
-    def __init__(self, points, densify, prune, *, native=False):
+    def __init__(self, points, densify, prune, *, native=False, conservative=False):
         self.native = native
+        self.conservative = conservative
         self.densify = densify
         self.prune = prune
         # Gradient sum, view count, max radius, birth step and last visible step.
@@ -73,7 +75,8 @@ class DensityControl:
         )
         limit = 0.01 if initial else 0.4
         param = model.opacities
-        if self.native:
+        reset_all = self.native and (initial or not self.conservative)
+        if reset_all:
             param.grad = None
             if not initial:
                 mask = self.stats[:, 4] != step
@@ -86,14 +89,25 @@ class DensityControl:
         state = optimizer.state.get(param)
         if state:
             for key in ("exp_avg", "exp_avg_sq"):
-                if self.native:
+                if reset_all:
                     state[key].zero_()
                 else:
                     state[key][mask] = 0
-        return len(mask) if self.native else int(mask.sum())
+        return len(mask) if reset_all else int(mask.sum())
 
     @torch.no_grad()
-    def plan(self, model, step, initial, capacity, support, conflicts, *, return_parents=False):
+    def plan(
+        self,
+        model,
+        step,
+        initial,
+        capacity,
+        support,
+        conflicts,
+        *,
+        return_parents=False,
+        contribution=None,
+    ):
         """Choose deletions, exact clones and two-child splits.
 
         With return_parents, also return the original row indices used to
@@ -107,6 +121,17 @@ class DensityControl:
             opacity = model.opacities[:, 0].sigmoid()
             if initial:
                 weak = opacity < 0.005
+            elif self.conservative:
+                # Give new rows time to gain opacity. A repeated depth contradiction
+                # is stronger evidence than a low-opacity but supported feature.
+                mature = step - birth >= 30
+                unsupported = ~self._supported(support, conflicts)
+                weak = mature & (
+                    (opacity < 0.25)
+                    | (size > 0.6)
+                    | (conflicts >= 3)
+                    | ((opacity < 0.7) & unsupported)
+                )
             elif self.native:
                 # The original densification postfix clears projected radii
                 # before the size test. Its world-space cutoff is 0.1 * 6 m.
@@ -122,12 +147,17 @@ class DensityControl:
                 )
             # Bound changes in support per maintenance pass, even on a camera cut.
             budget = min(len(keep) // (10 if initial else 50), len(keep) - 100)
-            if self.native:
+            if self.conservative and not initial:
+                budget = min(len(keep) // 10, len(keep) - 100)
+            elif self.native:
                 budget = len(keep) - 100
             if budget > 0:
                 idx = torch.where(weak)[0]
                 if len(idx) > budget:
-                    idx = idx[opacity[idx].topk(budget, largest=False).indices]
+                    rank = opacity
+                    if self.conservative and not initial and contribution is not None:
+                        rank = retention_score(opacity, support, conflicts, contribution)
+                    idx = idx[rank[idx].topk(budget, largest=False).indices]
                 keep[idx] = False
         pruned = len(keep) - int(keep.sum())
         slots = min(capacity - len(keep) + pruned, len(keep) // 10)

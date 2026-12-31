@@ -1,6 +1,7 @@
 """Incremental RGB-D mapping with one persistent SplatSLAM model and Adam state."""
 
 import math
+import os
 import random
 from collections import deque
 from copy import deepcopy
@@ -9,6 +10,7 @@ import torch
 from nerfstudio.data.scene_box import SceneBox
 from nerfstudio.models.splatfacto import RGB2SH
 
+from . import map_policy
 from .joint_raster import render_joint
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
@@ -43,15 +45,19 @@ def candidates(camera, batch, rendered=None, stride=8):
 
 
 @torch.no_grad()
-def keyframe_seeds(camera, batch, initial):
+def keyframe_seeds(camera, batch, initial, *, evidence=None, anchors=None):
     """Sample the full predicted RGB-D keyframe using MonoGS TUM ratios."""
     depth = batch["depth_image"][..., 0]
     rgb = batch["image"].float() / 255
     valid = torch.isfinite(depth) & (depth > 0) & (depth < 100) & (rgb.sum(-1) > 0.01)
-    v, u = torch.where(valid)
-    count = len(v) // (32 if initial else 128)
-    ids = torch.randperm(len(v), device=v.device)[:count]
-    v, u = v[ids], u[ids]
+    if not initial and (evidence is not None or anchors is not None):
+        v, u = map_policy.sample_pixels(valid, depth, evidence, anchors)
+        count = len(v)
+    else:
+        v, u = torch.where(valid)
+        count = len(v) // (32 if initial else 128)
+        ids = torch.randperm(len(v), device=v.device)[:count]
+        v, u = v[ids], u[ids]
     z = depth[v, u]
     x = (u - camera.cx.item()) * z / camera.fx.item()
     y = (v - camera.cy.item()) * z / camera.fy.item()
@@ -139,6 +145,10 @@ class OnlineMapper:
         self.exposure = exposure
         self.local_ba = local_ba
         self.rgbd_preset = rgbd_preset
+        self.experiments = (
+            set(os.getenv("SPLAT_EXPERIMENTS", "").split(",")) if rgbd_preset else set()
+        )
+        self.contribution = None
         self.adjustment = None
         self.adaptive_seeds = adaptive_seeds
         self.densify = densify
@@ -192,7 +202,33 @@ class OnlineMapper:
     @torch.no_grad()
     def extend(self, camera, batch):
         if self.rgbd_preset:
-            points, colors, scales = keyframe_seeds(camera, batch, self.model is None)
+            evidence = None
+            if self.model is not None and self.experiments & {"coverage", "prune", "stable"}:
+                from .tracking_raster import raster_evidence
+
+                evidence = raster_evidence(self.model, camera, self.near_plane)
+                if self.contribution is not None:
+                    consistent, contradiction = observation_masks(self.model.means, camera, batch)
+                    map_policy.observe_keyframe(
+                        self.support,
+                        self.conflicts,
+                        self.contribution,
+                        evidence[2],
+                        consistent,
+                        contradiction,
+                    )
+            coverage = "coverage" in self.experiments and evidence is not None
+            anchors = batch.get("anchor_pixels") if "anchors" in self.experiments else None
+            points, colors, scales = keyframe_seeds(
+                camera,
+                batch,
+                self.model is None,
+                evidence=evidence if coverage else None,
+                anchors=anchors,
+            )
+            if coverage and len(points):
+                fresh = map_policy.new_voxels(self.model.means, points)
+                points, colors, scales = points[fresh], colors[fresh], scales[fresh]
         else:
             rendered = None if self.model is None else self.model.eval()(camera)
             points, colors, scales = candidates(camera, batch, rendered, stride=self.seed_spacing)
@@ -215,7 +251,12 @@ class OnlineMapper:
             excess = count + len(points) - self.max_points
             if excess > 0:
                 drop = min(excess, self.max_points // 10)
-                scores = self.model.opacities.flatten().masked_fill(~keep, torch.inf)
+                scores = self.model.opacities.flatten()
+                if "prune" in self.experiments:
+                    scores = map_policy.retention_score(
+                        scores.sigmoid(), self.support, self.conflicts, self.contribution
+                    )
+                scores = scores.masked_fill(~keep, torch.inf)
                 keep[scores.topk(drop, largest=False).indices] = False
                 count -= drop
         room = self.max_points - count
@@ -225,27 +266,42 @@ class OnlineMapper:
         n = len(points)
         if self.adaptive_seeds:
             scales = adaptive_scales(points, batch["depth_image"], scales)
+        oriented = None
+        if n and "surface" in self.experiments:
+            from .surface import orient_seeds
+
+            scales, oriented = orient_seeds(camera, batch, points, scales)
         if self.model is None:
             self.initialize(points, colors)
             if self.rgbd_preset:
                 self.model.opacities.zero_()
                 self.model.quats.zero_()
                 self.model.quats[:, 0] = 1
+                if oriented is not None:
+                    self.model.quats.copy_(oriented)
             if self.adaptive_seeds:
                 self.model.scales.copy_(scales)
             if self.densify or self.scheduled_pruning:
                 self.model.collect_screen_gradients = self.densify
                 self.density = DensityControl(
-                    points, self.densify, self.scheduled_pruning, native=self.rgbd_preset
+                    points,
+                    self.densify,
+                    self.scheduled_pruning,
+                    native=self.rgbd_preset,
+                    conservative="prune" in self.experiments,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
+            if self.experiments & {"prune", "stable"}:
+                self.contribution = points.new_zeros(n)
             self.unsupported_pruned = 0
             return n, 0
         removed = self.model.num_points - count
         if n or removed:
-            quats = points.new_zeros(n, 4)
-            quats[:, 0] = 1
+            quats = oriented
+            if quats is None:
+                quats = points.new_zeros(n, 4)
+                quats[:, 0] = 1
             self._resize(
                 keep,
                 {
@@ -271,6 +327,9 @@ class OnlineMapper:
         n = len(additions["means"])
         self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
         self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
+        if self.contribution is not None:
+            # Children must earn independent visibility before becoming stable.
+            self.contribution = torch.cat((self.contribution[keep], self.contribution.new_zeros(n)))
         if self.density is not None:
             self.density.resize(keep, n, self.step)
         resize_map(self.model, self.optimizer, keep, additions)
@@ -438,7 +497,12 @@ class OnlineMapper:
         penalty = photo.new_zeros(())
         if not bootstrap:
             scales = self.model.scales.exp()
-            penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
+            if "surface" in self.experiments:
+                from .surface import shape_penalty
+
+                penalty = shape_penalty(scales)
+            else:
+                penalty = 10 * (scales - scales.mean(dim=1, keepdim=True)).abs().mean()
         if not torch.isfinite(photo + geometry + penalty):
             raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
         if not bootstrap:
@@ -534,6 +598,7 @@ class OnlineMapper:
                         self.support,
                         self.conflicts,
                         return_parents=True,
+                        contribution=self.contribution,
                     )
                     if self.rgbd_preset or nc or ns or deletions:
                         self._resize(keep, extra, parents=parents, split_count=ns)
@@ -548,6 +613,11 @@ class OnlineMapper:
             if self.rgbd_preset:
                 # The original mapper replaces densified tensors before Adam,
                 # so a new row cannot receive a gradient computed for its parent.
+                if not initial and "stable" in self.experiments:
+                    frozen = (
+                        (self.support >= 5) & (self.conflicts == 0) & (self.contribution >= 0.2)
+                    )
+                    map_policy.freeze_geometry(self.optimizer, frozen)
                 self.optimizer.step()
         stats = dict(
             step=self.step,
