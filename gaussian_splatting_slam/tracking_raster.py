@@ -6,15 +6,19 @@ from functools import lru_cache
 import torch
 from gsplat.utils import compute_cumulative_intersects, map_gaussian_to_intersects
 
+from .view_cache import cached_view_value
+
+
+def _read_pinhole(fx, fy, cx, cy, height, width):
+    fields = torch.stack([x.double().view(()) for x in (fx, fy, cx, cy)])
+    size = torch.stack([x.view(()) for x in (height, width)])
+    return (*fields.tolist(), *map(int, size.tolist()))
+
 
 def pinhole(view):
-    """Return fx, fy, cx, cy, height and width, read from the device once per view."""
-    values = view.__dict__.get("_pinhole")
-    if values is None:
-        fields = torch.stack([x.double().view(()) for x in (view.fx, view.fy, view.cx, view.cy)])
-        size = torch.stack([x.view(()) for x in (view.height, view.width)])
-        values = view.__dict__["_pinhole"] = (*fields.tolist(), *map(int, size.tolist()))
-    return values
+    """Read calibration again after a resize, replacement or in-place update."""
+    inputs = (view.fx, view.fy, view.cx, view.cy, view.height, view.width)
+    return cached_view_value(vars(view), "_pinhole", inputs, _read_pinhole)
 
 
 @lru_cache(maxsize=16)
