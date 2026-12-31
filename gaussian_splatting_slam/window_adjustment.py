@@ -33,6 +33,56 @@ def rgbd_losses(rgb, z, sample):
     return dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
 
 
+_MIN_ALPHA = 0.5
+
+
+class _FusedLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, image, alpha, exposure, target, lit, depth, valid):
+        import _splatslam_rgbd as cuda
+
+        values, grad, ga = cuda.normalized_loss(
+            image,
+            alpha,
+            exposure,
+            target.contiguous(),
+            lit.contiguous(),
+            depth.contiguous(),
+            valid.contiguous(),
+            _MIN_ALPHA,
+        )
+        ctx.save_for_backward(grad, ga, values[2:] if exposure.numel() else None)
+        return values[0], values[1]
+
+    @staticmethod
+    def backward(ctx, photo, geometry):
+        grad, ga, ge = ctx.saved_tensors
+        weights = torch.stack((photo, photo, photo, geometry))
+        exposure = None if ge is None else ge * photo
+        return grad * weights, ga * geometry, exposure, None, None, None, None
+
+
+def normalized_losses(image, alpha, sample, *, fused=False):
+    """Supervise expected axial depth only where accumulated coverage is reliable."""
+    target, lit, depth, valid = _observation(sample)
+    exposure = sample.get("exposure")
+    if fused:
+        ab = (
+            image.new_empty(0)
+            if exposure is None
+            else torch.as_tensor(exposure, dtype=image.dtype, device=image.device).contiguous()
+        )
+        photo, geometry = _FusedLoss.apply(image, alpha, ab, target, lit, depth, valid)
+    else:
+        rgb = apply_exposure(image[..., :3], exposure)
+        photo = 0.9 * ((rgb - target).abs() * lit).mean()
+        coverage = alpha[..., None]
+        z = image[..., 3:4] / coverage.clamp_min(_MIN_ALPHA)
+        residual = torch.where(valid & (coverage >= _MIN_ALPHA), z - depth, 0)
+        geometry = 0.1 * residual.abs().mean()
+    return dict(main_loss=photo, depth_loss=geometry)
+
+
 class LocalPose:
     """Left SE(3) increment to world-to-camera, using the tracker's CUDA pose derivative."""
 
@@ -89,7 +139,7 @@ class LocalPose:
 class WindowAdjustment:
     """Recreate the keyframe Adam optimizer whenever the active window changes."""
 
-    def __init__(self, window, local_ba, exposure):
+    def __init__(self, window, local_ba, exposure, *, fused=None):
         self.poses = {}
         self.exposures = {}
         for rank, (view, sample) in enumerate(reversed(window)):
@@ -110,7 +160,7 @@ class WindowAdjustment:
             )
         if self.exposures:
             groups.append(dict(params=list(self.exposures.values()), lr=0.01))
-        self.optimizer = torch.optim.Adam(groups)
+        self.optimizer = torch.optim.Adam(groups, fused=fused)
 
     def begin(self):
         for exposure in self.exposures.values():

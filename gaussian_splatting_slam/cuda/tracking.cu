@@ -714,9 +714,90 @@ Tensor projection_backward(const Tensor &xyz, const Tensor &cov, const Tensor &r
     return partials.sum(0);
 }
 
+// Each pixel contributes to two independent L1 losses. Save both image
+// adjoints during this pass so autograd need only apply the upstream weights.
+__global__ void normalized_rgbd(int n, const float *image, const float *alpha,
+        const float *exposure, const float *rgb, const bool *lit, const float *depth,
+        const bool *valid, float min_alpha, float *grad, float *ga, float *partials) {
+    constexpr int warps = threads / 32;
+    __shared__ float sums[4][warps];
+    const int i = blockIdx.x * threads + threadIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    float v[4] = {}; // photo, geometry, log gain gradient, bias gradient
+    if (i < n) {
+        const float gain = exposure ? expf(exposure[0]) : 1.f;
+        const float bias = exposure ? exposure[1] : 0.f;
+        const float photo = lit[i] ? .9f / (3*n) : 0.f;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            // Match the separate PyTorch multiply and add at the L1 cusp.
+            const float color = __fmul_rn(gain, image[4*i+j]);
+            const float r = color + bias - rgb[3*i+j];
+            const float d = photo * ((r > 0) - (r < 0));
+            v[0] += photo * fabsf(r);
+            v[2] += d * color;
+            v[3] += d;
+            grad[4*i+j] = gain * d;
+        }
+        float dz = 0.f, da = 0.f;
+        if (valid[i] && alpha[i] >= min_alpha) {
+            const float z = __fdiv_rn(image[4*i+3], alpha[i]);
+            const float r = z - depth[i];
+            v[1] = (.1f / n) * fabsf(r);
+            dz = (.1f / n) * ((r > 0) - (r < 0)) / alpha[i];
+            da = -dz * z;
+        }
+        grad[4*i+3] = dz;
+        ga[i] = da;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float sum = warp_sum(v[j]);
+        if (lane == 0) sums[j][warp] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sum = warp_sum(lane < warps ? sums[j][lane] : 0.f);
+            if (lane == 0) partials[4*blockIdx.x+j] = sum;
+        }
+    }
+}
+
+std::vector<Tensor> normalized_loss(const Tensor &image, const Tensor &alpha,
+        const Tensor &exposure, const Tensor &rgb, const Tensor &lit,
+        const Tensor &depth, const Tensor &valid, float min_alpha) {
+    check(image, image, at::kFloat);
+    check(alpha, image, at::kFloat);
+    check(exposure, image, at::kFloat);
+    check(rgb, image, at::kFloat);
+    check(lit, image, at::kBool, 1);
+    check(depth, image, at::kFloat);
+    check(valid, image, at::kBool, 1);
+    TORCH_CHECK(alpha.dim() == 2 && alpha.numel() > 0 && alpha.numel() <= INT_MAX / 4 &&
+                min_alpha > 0 && min_alpha <= 1, "Invalid coverage tensor or threshold");
+    const int n = alpha.numel();
+    TORCH_CHECK(image.numel() == 4*n && rgb.numel() == 3*n && lit.numel() == n &&
+                depth.numel() == n && valid.numel() == n &&
+                (exposure.numel() == 0 || exposure.numel() == 2), "Invalid RGB-D loss inputs");
+    c10::cuda::CUDAGuard guard(image.device());
+    const int blocks = (n+threads-1)/threads;
+    Tensor grad = at::empty_like(image), ga = at::empty_like(alpha);
+    Tensor partials = at::empty({blocks, 4}, image.options());
+    normalized_rgbd<<<blocks, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        n, image.data_ptr<float>(), alpha.data_ptr<float>(),
+        exposure.numel() ? exposure.data_ptr<float>() : nullptr, rgb.data_ptr<float>(),
+        lit.data_ptr<bool>(), depth.data_ptr<float>(), valid.data_ptr<bool>(), min_alpha,
+        grad.data_ptr<float>(), ga.data_ptr<float>(), partials.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {partials.sum(0), grad, ga};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("normalized_loss", &normalized_loss);
     m.def("filtered_intersections", &filtered_intersections);
     m.def("evidence", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
           const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {

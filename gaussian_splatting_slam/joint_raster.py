@@ -34,8 +34,8 @@ class _JointProjection(torch.autograd.Function):
         return gxy, gz, gq, rotation, translation, None, None, None, None, None
 
 
-def render_joint(model, view, pose, near_plane):
-    """Return composited RGB and unnormalized axial depth for one mapping view."""
+def render_joint(model, view, pose, near_plane, *, packed=False):
+    """Return RGB and axial depth, or packed RGBZ and opacity for normalized supervision."""
     if pose is None:
         camera = view.camera_to_worlds[0]
         c2w = camera * constants((1, -1, -1, 1), camera.device)
@@ -84,7 +84,9 @@ def render_joint(model, view, pose, near_plane):
     # SH degree zero is independent of the viewing direction.
     rgb = (model.features_dc * 0.28209479177387814 + 0.5).clamp_min(0)
     features = torch.cat((rgb, z[:, None]), dim=1)
-    image, _ = rasterize_map(
+    image, alpha = rasterize_map(
         xy, z, radii, conics, hits, features, model.opacities.sigmoid(), height, width
     )
+    if packed:
+        return image, alpha
     return image[..., :3], image[..., 3:4]

@@ -16,7 +16,7 @@ from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
 from .tracking_raster import raster_visibility
 from .tracking_loss import apply_exposure
-from .window_adjustment import WindowAdjustment, rgbd_losses
+from .window_adjustment import WindowAdjustment, normalized_losses, rgbd_losses
 
 
 @torch.no_grad()
@@ -148,6 +148,8 @@ class OnlineMapper:
         self.experiments = (
             set(os.getenv("SPLAT_EXPERIMENTS", "").split(",")) if rgbd_preset else set()
         )
+        self.normalize_depth = bool(self.experiments & {"normalized", "fused"})
+        self.fused_adam = True if "fused-adam" in self.experiments else None
         self.contribution = None
         self.adjustment = None
         self.adaptive_seeds = adaptive_seeds
@@ -197,7 +199,7 @@ class OnlineMapper:
             groups.append(dict(name=name, params=[param], lr=cfg.lr, eps=cfg.eps))
             if self.keyframe_mode and name == "scales":
                 groups[-1]["lr"] = 0.006
-        self.optimizer = torch.optim.Adam(groups)
+        self.optimizer = torch.optim.Adam(groups, fused=self.fused_adam)
 
     @torch.no_grad()
     def extend(self, camera, batch):
@@ -453,11 +455,14 @@ class OnlineMapper:
                     random.shuffle(active)
                 yield active.pop()
 
+    def _history_views(self):
+        """Select up to two distinct evicted views per joint optimizer step."""
+        return random.sample(self.history, min(2, len(self.history)))
+
     def _window_views(self):
-        # The newest keyframe is at the end of the deque. Re-sample up to
-        # two distinct evicted views for each optimizer step.
+        # The newest keyframe is at the end of the deque.
         yield from reversed(self.window)
-        for view, sample in random.sample(self.history, min(2, len(self.history))):
+        for view, sample in self._history_views():
             if self.rgbd_preset:
                 device = self.model.means.device
                 sample = dict(
@@ -479,9 +484,18 @@ class OnlineMapper:
             depth_xy = None
             if self.rgbd_preset:
                 pose = self.adjustment.poses.get(sample["frame_index"]) if self.adjustment else None
-                rgb, z = render_joint(self.model, view, pose, self.near_plane)
-                losses = rgbd_losses(rgb, z, sample)
-                del rgb, z
+                if self.normalize_depth:
+                    image, alpha = render_joint(
+                        self.model, view, pose, self.near_plane, packed=True
+                    )
+                    losses = normalized_losses(
+                        image, alpha, sample, fused="fused" in self.experiments
+                    )
+                    del image, alpha
+                else:
+                    rgb, z = render_joint(self.model, view, pose, self.near_plane)
+                    losses = rgbd_losses(rgb, z, sample)
+                    del rgb, z
             else:
                 outputs = self.model(view)
                 losses = self._rgbd_losses(outputs, sample)
@@ -547,7 +561,9 @@ class OnlineMapper:
             joint = self.joint_window and (keyframe or self.rgbd_preset) and self.keyframes > 1
             if joint and (self.local_ba or self.exposure):
                 if keyframe:
-                    self.adjustment = WindowAdjustment(self.window, self.local_ba, self.exposure)
+                    self.adjustment = WindowAdjustment(
+                        self.window, self.local_ba, self.exposure, fused=self.fused_adam
+                    )
                 adjustment = self.adjustment
                 adjustment.begin()
             views = self._mapping_views(camera, batch, keyframe, iterations)
