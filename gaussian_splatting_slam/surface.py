@@ -7,11 +7,11 @@ from torch.nn.functional import normalize
 
 
 @torch.no_grad()
-def orient_seeds(camera, batch, points, scales):
-    """Align local Z with a depth normal only where opposite slopes agree."""
+def _depth_normals(camera, batch, points):
+    """Estimate world normals at projected centers with consistent opposite slopes."""
     depth = batch["depth_image"][..., 0]
     h, w = depth.shape
-    pose = camera.camera_to_worlds[0].to(points)
+    pose = camera.camera_to_worlds[0, :3].to(points)
     # Map the newly backprojected rows back to their pixel centers. This also
     # works when coverage sampling has reordered or thinned the candidates.
     axes = pose[:, :3] * points.new_tensor([1, -1, -1])
@@ -33,7 +33,46 @@ def orient_seeds(camera, batch, points, scales):
     valid &= (a * b).sum(-1) > 0.95
     normal = normalize(a + b, dim=-1)
     valid &= (normalize(p, dim=-1) * normal).sum(-1).abs() > 0.35
-    normal = normal @ axes.T
+    return normal @ axes.T, valid, z[:, 0], local[:, 2]
+
+
+@torch.no_grad()
+def tangent_children(means, parents, window):
+    """Remove out-of-plane motion only for pairs supported by recent views."""
+    views = {s["frame_index"]: (c, s) for c, s in window}
+    if len(views) < 2:
+        return 0
+    votes = torch.zeros_like(parents)
+    support = parents.new_zeros(len(parents), 1)
+    for camera, batch in list(views.values())[-4:]:
+        normal, valid, depth, z = _depth_normals(camera, batch, parents)
+        valid &= (z > 0) & ((depth - z).abs() <= 0.02 + 0.04 * depth)
+        # Sign-align normals to the first observation at each parent.
+        flip = (normal * votes).sum(1, True) < 0
+        votes += torch.where(valid[:, None], torch.where(flip, -normal, normal), 0)
+        support += valid[:, None]
+    agree = (support >= 2) & (votes.norm(dim=1, keepdim=True) >= 0.97 * support)
+    normal = normalize(votes, dim=-1)
+    n = len(parents)
+    shift = (means[:n] - means[n : 2 * n]) * 0.5
+    tangent = shift - (shift * normal).sum(1, True) * normal
+    # An almost normal split would collapse onto a duplicate. Use a tangent
+    # in the same plane with bounded displacement in that case.
+    radius = shift.norm(dim=1, keepdim=True)
+    basis = torch.zeros_like(normal).scatter_(1, normal.abs().argmin(1, True), 1)
+    fallback = normalize(torch.linalg.cross(normal, basis), dim=-1)
+    tangent = torch.where(
+        tangent.norm(dim=1, keepdim=True) < 0.25 * radius, 0.5 * radius * fallback, tangent
+    )
+    means[:n] = torch.where(agree, parents + tangent, means[:n])
+    means[n : 2 * n] = torch.where(agree, parents - tangent, means[n : 2 * n])
+    return int(agree.sum())
+
+
+@torch.no_grad()
+def orient_seeds(camera, batch, points, scales):
+    """Align local Z with a depth normal only where opposite slopes agree."""
+    normal, valid, _, _ = _depth_normals(camera, batch, points)
     # Both normal signs define the same ellipsoid. Choose the shorter rotation
     # from +Z so that the WXYZ quaternion is well-conditioned near -Z.
     normal = torch.where(normal[:, 2:] < 0, -normal, normal)

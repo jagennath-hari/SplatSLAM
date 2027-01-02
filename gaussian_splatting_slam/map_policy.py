@@ -85,12 +85,12 @@ def sample_pixels(valid, depth, evidence=None, anchors=None):
     return ids // width, ids % width
 
 
-def new_voxels(existing, candidates):
-    """Reject occupied 1 cm cells and keep the first candidate in each new cell."""
+def new_voxels(existing, candidates, *, cells_per_meter=100):
+    """Reject occupied cells and keep the first candidate in each new cell."""
     # Pack three signed 21-bit cell coordinates. The map stays near the origin
     # (10 km in each direction). Existing rows precede candidates in a stable sort.
     points = torch.cat((existing, candidates))
-    x, y, z = (points * 100).floor().long().unbind(1)
+    x, y, z = (points * cells_per_meter).floor().long().unbind(1)
     bits = (1 << 21) - 1
     keys = ((x & bits) << 42) | ((y & bits) << 21) | (z & bits)
     ordered, permutation = keys.sort(stable=True)
@@ -115,6 +115,38 @@ def retention_score(opacity, support, conflicts, contribution):
     """Protect repeat contributors and demote contradicted geometry at capacity."""
     reliability = ((support - conflicts) / 4).clamp(-1, 1)
     return opacity * (1 + 0.5 * reliability + 0.25 * contribution)
+
+
+@torch.no_grad()
+def surface_representatives(model, support, conflicts, contribution):
+    """Keep one strong contributor per occupied 2 cm cell with independent support."""
+    opacity = model.opacities.detach().sigmoid().flatten()
+    size = model.scales.detach().amax(1).exp()
+    valid = (support >= 3) & (conflicts == 0) & (contribution >= 0.15)
+    valid &= (opacity >= 0.15) & (size <= 0.6)
+    rank = (contribution * opacity).masked_fill(~valid, -1)
+    order = rank.argsort(descending=True, stable=True)
+    # Stable sorting in new_voxels selects the highest-ranked row on ties.
+    points = model.means.detach()
+    first = new_voxels(points[:0], points[order], cells_per_meter=50)
+    return valid & torch.empty_like(valid).scatter_(0, order, first)
+
+
+@torch.no_grad()
+def geometry_step(optimizer, support, conflicts, contribution):
+    """Damp actual Adam displacements, including momentum, on reliable rows."""
+    strength = ((support - 2) / 4).clamp(0, 1) * (contribution / 0.25).clamp(0, 1)
+    strength = (0.9 * strength).masked_fill_(conflicts > 0, 0)[:, None]
+    previous = []
+    for group in optimizer.param_groups:
+        if group["name"] in ("means", "scales", "quats"):
+            (param,) = group["params"]
+            if param.grad is not None:
+                previous.append((param, param.clone()))
+    optimizer.step()
+    for param, old in previous:
+        param.lerp_(old, strength)
+    return strength
 
 
 @torch.no_grad()

@@ -156,6 +156,10 @@ class OnlineMapper:
         self.normalize_depth = bool(self.experiments & {"normalized", "fused", "dual"})
         self.fused_adam = True if "fused-adam" in self.experiments else None
         self.contribution = None
+        self.track_support = bool(
+            self.experiments
+            & {"prune", "stable", "protect-children", "geometry-lock", "surface-retention"}
+        )
         self.adjustment = None
         self.adaptive_seeds = adaptive_seeds
         self.densify = densify
@@ -221,7 +225,7 @@ class OnlineMapper:
             evidence = None
             residual = "residual-seeds" in self.experiments
             if self.model is not None and (
-                residual or self.experiments & {"coverage", "prune", "stable", "protect-children"}
+                residual or self.track_support or "coverage" in self.experiments
             ):
                 from .tracking_raster import raster_evidence
 
@@ -274,17 +278,21 @@ class OnlineMapper:
             if excess > 0:
                 drop = min(excess, self.max_points // 10)
                 scores = self.model.opacities.flatten()
-                if self.experiments & {"prune", "protect-children"}:
+                rank_support = self.experiments & {"prune", "protect-children", "surface-retention"}
+                if rank_support:
                     scores = map_policy.retention_score(
                         scores.sigmoid(), self.support, self.conflicts, self.contribution
                     )
                 if "residual-seeds" in self.experiments:
-                    prior = (
-                        scores
-                        if self.experiments & {"prune", "protect-children"}
-                        else scores.sigmoid()
-                    )
+                    prior = scores if rank_support else scores.sigmoid()
                     scores = map_policy.residual_retention(evidence, prior)
+                if "surface-retention" in self.experiments:
+                    representatives = map_policy.surface_representatives(
+                        self.model, self.support, self.conflicts, self.contribution
+                    )
+                    # Prefer eviction of redundant rows. Use a finite bonus so
+                    # a fully supported map can still admit unseen surfaces.
+                    scores = scores + 2 * representatives
                 scores = scores.masked_fill(~keep, torch.inf)
                 keep[scores.topk(drop, largest=False).indices] = False
                 count -= drop
@@ -332,10 +340,12 @@ class OnlineMapper:
                     reserve="reserve-growth" in self.experiments,
                     protect="protect-children" in self.experiments,
                     detail_policy=detail,
+                    tangent="tangent-split" in self.experiments,
+                    retain_surfaces="surface-retention" in self.experiments,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
-            if self.experiments & {"prune", "stable", "protect-children"}:
+            if self.track_support:
                 self.contribution = points.new_zeros(n)
             self.unsupported_pruned = 0
             return n, 0
@@ -531,9 +541,7 @@ class OnlineMapper:
         return rgbd_losses(outputs["rgb"], raw_z, sample, ssim="ssim-loss" in self.experiments)
 
     def _joint_losses(self, view, sample, pose):
-        if "normal" in self.experiments:
-            from .ray_surface import surface_loss
-
+        if self.experiments & {"normal", "ray-distortion"}:
             image, alpha, second = render_joint(
                 self.model, view, pose, self.near_plane, packed=True, moments=True
             )
@@ -555,7 +563,13 @@ class OnlineMapper:
         if pose is not None and "landmarks" in sample:
             losses["landmark_loss"] = pose.landmark_loss(image[..., 3], alpha)
         if "normal" in self.experiments:
+            from .ray_surface import surface_loss
+
             losses["surface_loss"] = surface_loss(image, alpha, second, sample, view)
+        if "ray-distortion" in self.experiments:
+            from .ray_distortion import distortion_loss
+
+            losses["distortion_loss"] = distortion_loss(image, alpha, second, sample["depth_image"])
         return losses
 
     def _backward_views(self, views, *, bootstrap=False):
@@ -705,6 +719,8 @@ class OnlineMapper:
                         self.conflicts,
                         return_parents=True,
                         contribution=self.contribution,
+                        window=self.window,
+                        stats=detail_stats,
                     )
                     if self.rgbd_preset or nc or ns or deletions:
                         self._resize(keep, extra, parents=parents, split_count=ns)
@@ -724,7 +740,14 @@ class OnlineMapper:
                         (self.support >= 5) & (self.conflicts == 0) & (self.contribution >= 0.2)
                     )
                     map_policy.freeze_geometry(self.optimizer, frozen)
-                self.optimizer.step()
+                if not initial and "geometry-lock" in self.experiments:
+                    damping = map_policy.geometry_step(
+                        self.optimizer, self.support, self.conflicts, self.contribution
+                    )
+                    if keyframe and i == iterations - 1:
+                        detail_stats["geometry_damped"] = int((damping > 0).sum())
+                else:
+                    self.optimizer.step()
         stats = dict(
             step=self.step,
             added=added,

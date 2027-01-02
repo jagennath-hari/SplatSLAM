@@ -6,8 +6,9 @@ import torch
 from gsplat._torch_impl import quat_to_rotmat
 from scipy.spatial import cKDTree
 
-from .map_policy import retention_score
+from .map_policy import retention_score, surface_representatives
 from .opacity import brush_children, split_children
+from .surface import tangent_children
 from .tracking_raster import constants
 
 
@@ -75,7 +76,11 @@ class DensityControl:
         reserve=False,
         protect=False,
         detail_policy=None,
+        tangent=False,
+        retain_surfaces=False,
     ):
+        self.tangent = tangent
+        self.retain_surfaces = retain_surfaces
         self.persistent = persistent
         self.reserve = reserve
         self.detail_policy = detail_policy
@@ -186,6 +191,8 @@ class DensityControl:
         *,
         return_parents=False,
         contribution=None,
+        window=(),
+        stats=None,
     ):
         """Choose deletions, exact clones and two-child splits.
 
@@ -237,6 +244,11 @@ class DensityControl:
                 observed = (support >= 2) | ((step - birth <= 150) & (support >= 1))
                 reliable = observed & (conflicts == 0) & (opacity >= 0.05) & (size <= 0.6)
                 weak &= ~(self.split_child & reliable)
+            if self.retain_surfaces and not initial:
+                preserve = surface_representatives(model, support, conflicts, contribution)
+                if stats is not None:
+                    stats["surfaces_preserved"] = int((weak & preserve).sum())
+                weak &= ~preserve
             # Bound changes in support per maintenance pass, even on a camera cut.
             budget = min(len(keep) // (10 if initial else 50), len(keep) - 100)
             if self.conservative and not initial:
@@ -311,6 +323,10 @@ class DensityControl:
                 extra["means"][n : 2 * n] -= shift
             if not self.brush and not self.transmit and self.detail is None:
                 extra["scales"][: 2 * n] -= math.log(1.6)
+            if self.tangent and not initial:
+                pairs = tangent_children(extra["means"], model.means[split], window)
+                if stats is not None:
+                    stats["tangent_pairs"] = pairs
             if self.detail_policy is not None:
                 self.detail_policy.color_children(extra, split, model)
         result = keep, extra, len(clone), n, pruned
