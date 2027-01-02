@@ -3,19 +3,23 @@
 import torch
 import torch.nn.functional as F
 
+from .adaptive_sh import angular_step, fit_views
 from .sh2 import basis2
+from .sh3 import basis3
 from .tracking_raster import _project_tiles, _raster_backend
 
 DC = 0.28209479177387814
 L1 = 0.4886025119029199
 
 
-def _basis(means, center, quadratic=False):
+def _basis(means, center, quadratic=False, adaptive=False):
     # Match gsplat's first-order real SH convention. Treat directions as
     # constants during joint refinement, as in the frozen-map pose tracker.
     direction = F.normalize((means - center).detach(), dim=-1)
     x, y, z = direction.unbind(-1)
     first = L1 * torch.stack((-y, z, -x), dim=-1)
+    if adaptive:
+        return torch.cat((first, basis2(direction), basis3(direction)), dim=-1)
     return torch.cat((first, basis2(direction)), dim=-1) if quadratic else first
 
 
@@ -26,12 +30,12 @@ def _colors(dc, sh, basis):
     return rgb.clamp_min(0)
 
 
-def directional_rgb(model, center, *, quadratic=False):
-    basis = _basis(model.means, center, quadratic)
+def directional_rgb(model, center, *, quadratic=False, adaptive=False):
+    basis = _basis(model.means, center, quadratic, adaptive)
     return _colors(model.features_dc, model.features_rest[:, : basis.shape[1]], basis)
 
 
-def _step(rows, bases, rest):
+def _step(rows, bases, rest, *, adaptive=False):
     # Each row holds W^T residual and a conservative diagonal curvature.
     # Require support from distinct views and damp poorly observed rows.
     rhs, weight = torch.stack(rows).split((3, 1), dim=-1)
@@ -41,6 +45,9 @@ def _step(rows, bases, rest):
     offset = torch.where(supported, offset.clamp(-0.025, 0.025), 0.0)
     if not bases or len(bases) < 3:
         return offset / DC, rest
+    if adaptive:
+        compensation, proposal = angular_step(rows, bases, rest)
+        return (offset - compensation) / DC, proposal
 
     # Three fit cameras cannot reliably constrain every slope plus DC.
     # Fit one regularized direction in the selected SH basis per update.
@@ -76,7 +83,7 @@ def _render(projection, opacity, rgb):
 
 
 @torch.no_grad()
-def refine(model, window, near_plane, *, directional=False, quadratic=False):
+def refine(model, window, near_plane, *, directional=False, quadratic=False, adaptive=False):
     """Fit observed RGB on reliable depth support and veto on another view."""
     import _splatslam_rgbd as cuda
 
@@ -84,19 +91,22 @@ def refine(model, window, near_plane, *, directional=False, quadratic=False):
     if len(window) < 3:
         return stats
     stats["color_ls_attempted"] = 1
-    directional = directional or quadratic
-    dc, rest = model.features_dc, model.features_rest[:, : 8 if quadratic else 3]
+    directional = directional or quadratic or adaptive
+    terms = 15 if adaptive else 8 if quadratic else 3
+    dc, rest = model.features_dc, model.features_rest[:, :terms]
     opacity = model.opacities.sigmoid()
     rows, bases, checks = [], [], []
     # Hold back the penultimate keyframe. Check that the newest keyframe,
     # which will overlap the next tracking input, also benefits.
     fit = [window[0], window[-3], window[-1]] if len(window) >= 4 else [window[0], window[-1]]
+    if adaptive:
+        fit = fit_views(window)
     for i, (camera, sample) in enumerate([*fit, window[-2]]):
         projection = _project_tiles(model, camera, near_plane)
         if projection[2] is None:
             return stats
         basis = (
-            _basis(model.means, camera.camera_to_worlds[0, :3, 3], quadratic)
+            _basis(model.means, camera.camera_to_worlds[0, :3, 3], quadratic, adaptive)
             if directional
             else None
         )
@@ -115,7 +125,7 @@ def refine(model, window, near_plane, *, directional=False, quadratic=False):
         if i >= len(fit) - 1:
             checks.append((projection, basis, target, valid, error.square().sum(-1)))
 
-    change, proposal = _step(rows, bases, rest)
+    change, proposal = _step(rows, bases, rest, adaptive=adaptive)
     new_dc = dc + change
     accept = torch.isfinite(change).all()
     for projection, basis, target, valid, initial in checks:
@@ -130,8 +140,12 @@ def refine(model, window, near_plane, *, directional=False, quadratic=False):
         dc.copy_(new_dc)
         if directional:
             stats["sh_updated"] = int((proposal != rest).flatten(1).any(dim=1).sum())
-            if quadratic:
-                stats["sh2_updated"] = int((proposal[:, 3:] != rest[:, 3:]).flatten(1).any(1).sum())
+            if quadratic or adaptive:
+                stats["sh2_updated"] = int(
+                    (proposal[:, 3:8] != rest[:, 3:8]).flatten(1).any(1).sum()
+                )
+            if adaptive:
+                stats["sh3_updated"] = int((proposal[:, 8:] != rest[:, 8:]).flatten(1).any(1).sum())
             rest.copy_(proposal)
         stats["color_ls_accepted"] = 1
     return stats

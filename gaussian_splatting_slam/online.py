@@ -181,7 +181,9 @@ class OnlineMapper:
         self.model = None
         self.support = self.conflicts = None
         self.config = deepcopy(MetricMethod.config)
-        if "quadratic-sh" in self.experiments:
+        if "adaptive-sh" in self.experiments:
+            self.config.pipeline.model.sh_degree = 3
+        if self.experiments & {"quadratic-sh", "adaptive-sh"}:
             # The color solver gates its own updates by angular support.
             self.config.pipeline.model.sh_degree_interval = 1
         if keyframe_mode:
@@ -219,7 +221,7 @@ class OnlineMapper:
             evidence = None
             residual = "residual-seeds" in self.experiments
             if self.model is not None and (
-                residual or self.experiments & {"coverage", "prune", "stable"}
+                residual or self.experiments & {"coverage", "prune", "stable", "protect-children"}
             ):
                 from .tracking_raster import raster_evidence
 
@@ -272,12 +274,16 @@ class OnlineMapper:
             if excess > 0:
                 drop = min(excess, self.max_points // 10)
                 scores = self.model.opacities.flatten()
-                if "prune" in self.experiments:
+                if self.experiments & {"prune", "protect-children"}:
                     scores = map_policy.retention_score(
                         scores.sigmoid(), self.support, self.conflicts, self.contribution
                     )
                 if "residual-seeds" in self.experiments:
-                    prior = scores if "prune" in self.experiments else scores.sigmoid()
+                    prior = (
+                        scores
+                        if self.experiments & {"prune", "protect-children"}
+                        else scores.sigmoid()
+                    )
                     scores = map_policy.residual_retention(evidence, prior)
                 scores = scores.masked_fill(~keep, torch.inf)
                 keep[scores.topk(drop, largest=False).indices] = False
@@ -307,6 +313,11 @@ class OnlineMapper:
             if self.adaptive_seeds:
                 self.model.scales.copy_(scales)
             if self.densify or self.scheduled_pruning:
+                detail = None
+                if self.experiments & {"frequency-split", "contrast-children", "spatial-texture"}:
+                    from .split_detail import SplitDetail
+
+                    detail = SplitDetail(self.experiments, self.near_plane)
                 self.model.collect_screen_gradients = self.densify
                 self.density = DensityControl(
                     points,
@@ -317,10 +328,14 @@ class OnlineMapper:
                     transmit="transmit" in self.experiments,
                     structure="structure-split" in self.experiments,
                     brush="brush-split" in self.experiments,
+                    persistent="persistent-stats" in self.experiments,
+                    reserve="reserve-growth" in self.experiments,
+                    protect="protect-children" in self.experiments,
+                    detail_policy=detail,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
-            if self.experiments & {"prune", "stable"}:
+            if self.experiments & {"prune", "stable", "protect-children"}:
                 self.contribution = points.new_zeros(n)
             self.unsupported_pruned = 0
             return n, 0
@@ -361,7 +376,7 @@ class OnlineMapper:
             # Children must earn independent visibility before becoming stable.
             self.contribution = torch.cat((self.contribution[keep], self.contribution.new_zeros(n)))
         if self.density is not None:
-            self.density.resize(keep, n, self.step)
+            self.density.resize(keep, n, self.step, split_count=split_count)
         if self.experiments & {"dual", "transmit"}:
             opacity.prepare_resize(
                 self.model,
@@ -613,13 +628,14 @@ class OnlineMapper:
             else:
                 batch.pop("exposure", None)
         cloned = split = pruned = reset = 0
+        detail_stats = {}
         if self.rgbd_preset:
             # Compute overlap before inserting points. Every visibility mask
             # must refer to the same rows as the map used during tracking.
             keyframe = self._select_keyframe(camera, batch)
             added, removed = self.extend(camera, batch) if keyframe else (0, 0)
             if keyframe and not initial:
-                self.density.stats[:, :3].zero_()
+                self.density.keyframe()
         else:
             added, removed = self.extend(camera, batch)
         if self.keyframe_mode:
@@ -677,6 +693,9 @@ class OnlineMapper:
             if self.density is not None:
                 due = self.step % 100 == int(self.rgbd_preset) if initial else self.step % 150 == 50
                 if due:
+                    detail = self.density.detail_policy
+                    if detail is not None and not initial:
+                        detail.prepare(self.model, self.window, detail_stats)
                     keep, extra, nc, ns, deletions, parents = self.density.plan(
                         self.model,
                         self.step,
@@ -718,6 +737,7 @@ class OnlineMapper:
         )
         if self.density is not None:
             stats.update(cloned=cloned, split=split, density_pruned=pruned, opacity_reset=reset)
+            stats.update(detail_stats)
         if self.keyframe_mode:
             stats.update(
                 keyframe=keyframe,
@@ -734,10 +754,9 @@ class OnlineMapper:
         if self.sampling_floor is not None and keyframe:
             supported, _ = observation_masks(self.model.means.detach(), camera, batch)
             stats["mip_adjusted"] = self.sampling_floor.apply(self.model, camera, supported)
-        if (
-            self.experiments & {"color-ls", "selective-sh", "quadratic-sh"}
-            and keyframe
-            and len(self.window) >= 3
+        if len(self.window) >= 3 and (
+            "adaptive-sh" in self.experiments
+            or (keyframe and self.experiments & {"color-ls", "selective-sh", "quadratic-sh"})
         ):
             from .color_solve import refine
 
@@ -748,6 +767,7 @@ class OnlineMapper:
                     self.near_plane,
                     directional="selective-sh" in self.experiments,
                     quadratic="quadratic-sh" in self.experiments,
+                    adaptive="adaptive-sh" in self.experiments,
                 )
             )
         if "color-refine" in self.experiments:

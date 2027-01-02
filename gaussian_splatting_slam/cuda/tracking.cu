@@ -976,6 +976,7 @@ std::vector<Tensor> normalized_loss(const Tensor &image, const Tensor &alpha,
 }
 
 #include "color_solve.cuh"
+#include "detail.cuh"
 #include "ssim_loss.cuh"
 
 template<bool subtiles>
@@ -1008,6 +1009,7 @@ void bind_raster(pybind11::module_ &m) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("color_equations", &color_equations);
+    m.def("detail_pixels", &detail_pixels);
     m.def("ssim_loss", &ssim_loss);
     m.def("normalized_loss", &normalized_loss);
     m.def("filtered_intersections", &filtered_intersections);

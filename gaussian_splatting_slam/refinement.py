@@ -71,7 +71,16 @@ class DensityControl:
         transmit=False,
         structure=False,
         brush=False,
+        persistent=False,
+        reserve=False,
+        protect=False,
+        detail_policy=None,
     ):
+        self.persistent = persistent
+        self.reserve = reserve
+        self.detail_policy = detail_policy
+        self.split_child = points.new_zeros(len(points), dtype=torch.bool) if protect else None
+        self.bootstrap = True
         self.brush = brush
         self.transmit = transmit
         self.native = native
@@ -83,10 +92,21 @@ class DensityControl:
         self.detail = points.new_zeros(len(points), 3) if structure else None
         self.detail_step = -15
 
-    def resize(self, keep, count, step):
+    def keyframe(self):
+        """Discard bootstrap evidence once, then optionally span keyframe changes."""
+        if self.bootstrap or not self.persistent:
+            self.stats[:, :3].zero_()
+        self.bootstrap = False
+
+    def resize(self, keep, count, step, *, split_count=0):
         new = self.stats.new_zeros(count, 5)
         new[:, 3:] = step
         self.stats = torch.cat((self.stats[keep], new))
+        if self.split_child is not None:
+            # New rows are ordered as two child blocks followed by clones.
+            child = self.split_child.new_zeros(count)
+            child[: 2 * split_count] = True
+            self.split_child = torch.cat((self.split_child[keep], child))
         if self.detail is not None:
             self.detail = torch.cat((self.detail[keep], new[:, :3]))
 
@@ -178,6 +198,8 @@ class DensityControl:
             variation, axis = self.detail.max(1)
             score = score * (1 + variation)
             self.detail.zero_()
+        if self.detail_policy is not None:
+            score = self.detail_policy.adjust(score, initial)
         size = model.scales.exp().amax(dim=1)
         keep = torch.ones_like(views, dtype=torch.bool)
         if self.prune:
@@ -208,6 +230,13 @@ class DensityControl:
                     & (views >= 3)
                     & ((opacity < 0.05) | (suspect & unconfirmed))
                 )
+            if self.split_child is not None and not initial:
+                # A split reduces opacity. Let one independently observed child
+                # survive its first maintenance interval. Require repeated depth
+                # agreement thereafter. Replays alone cannot earn protection.
+                observed = (support >= 2) | ((step - birth <= 150) & (support >= 1))
+                reliable = observed & (conflicts == 0) & (opacity >= 0.05) & (size <= 0.6)
+                weak &= ~(self.split_child & reliable)
             # Bound changes in support per maintenance pass, even on a camera cut.
             budget = min(len(keep) // (10 if initial else 50), len(keep) - 100)
             if self.conservative and not initial:
@@ -226,6 +255,10 @@ class DensityControl:
         slots = min(capacity - len(keep) + pruned, len(keep) // 10)
         if self.native:
             slots = capacity - len(keep) + pruned
+        if self.reserve and initial:
+            # The initial image receives many more updates than later views.
+            # Cap single-view growth, without evicting existing seed rows.
+            slots = min(slots, max(0, capacity // 3 - len(keep) + pruned))
         active = (
             torch.where(keep & (score >= 0.0002) & (views >= (1 if self.native else 2)))[0]
             if self.densify
@@ -278,5 +311,7 @@ class DensityControl:
                 extra["means"][n : 2 * n] -= shift
             if not self.brush and not self.transmit and self.detail is None:
                 extra["scales"][: 2 * n] -= math.log(1.6)
+            if self.detail_policy is not None:
+                self.detail_policy.color_children(extra, split, model)
         result = keep, extra, len(clone), n, pruned
         return (*result, source) if return_parents else result

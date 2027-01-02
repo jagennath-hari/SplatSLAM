@@ -107,10 +107,12 @@ def _project_tiles(model, camera, near_plane):
 def mapping_rgb(model, center):
     """Use the same radiance for joint refinement and residual-guided insertion."""
     modes = os.getenv("SPLAT_EXPERIMENTS", "").split(",")
-    if "selective-sh" in modes or "quadratic-sh" in modes:
+    if "selective-sh" in modes or "quadratic-sh" in modes or "adaptive-sh" in modes:
         from .color_solve import directional_rgb
 
-        return directional_rgb(model, center, quadratic="quadratic-sh" in modes)
+        return directional_rgb(
+            model, center, quadratic="quadratic-sh" in modes, adaptive="adaptive-sh" in modes
+        )
     return (model.features_dc * 0.28209479177387814 + 0.5).clamp_min(0)
 
 
