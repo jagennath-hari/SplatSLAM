@@ -60,6 +60,30 @@ __device__ __forceinline__ float opacity_at(float dx, float dy, float3 c, float 
     return sigma < 0.f ? 0.f : opacity * __expf(-sigma);
 }
 
+// Each warp already owns two adjacent rows in this 16x16 tile. Bound the
+// above-cutoff ellipse on each axis, retaining every warp it could touch.
+// For a fixed y, minimizing the quadratic over x gives det(Q)*dy^2/Qxx.
+// Inflate the interval for fp32 cancellation and the approximate exponential.
+// Uncertain projections take the original per-pixel path.
+__device__ __forceinline__ unsigned subtile_mask(float3 p, float3 q) {
+    if (p.z < cutoff) return 0;
+    constexpr float guard = 64.f * FLT_EPSILON;
+    const float det = (1.f - guard) * (q.x * q.z) - q.y * q.y;
+    if (!(q.x > 0.f && q.z > 0.f && det > FLT_MIN && isfinite(det) &&
+          isfinite(p.x) && isfinite(p.y) && isfinite(p.z))) return 0xffu;
+    const float scale = (2.f * __logf(p.z / cutoff) + guard) / det;
+    if (!(scale > FLT_MIN && isfinite(scale))) return 0xffu;
+    const float ex = sqrtf(scale * q.z) + guard * (1.f + fabsf(p.x));
+    const float ey = sqrtf(scale * q.x) + guard * (1.f + fabsf(p.y));
+    const float x = p.x - float(blockIdx.x * side);
+    const float y = p.y - float(blockIdx.y * side);
+    if (x + ex < 0 || x - ex > side - 1 || y + ey < 0 || y - ey > side - 1)
+        return 0;
+    const int first = int(ceilf(fmaxf(0.f, y - ey))) / 2;
+    const int last = int(fminf(side - 1.f, y + ey)) / 2;
+    return (0xffu << first) & ((2u << last) - 1u);
+}
+
 __device__ __forceinline__ int2 range_for_tile(Scene s) {
     int2 r = s.bins[blockIdx.y * gridDim.x + blockIdx.x];
     if (r.x < 0 || r.x > r.y || r.y > s.intersections) return {0, 0};
@@ -73,10 +97,11 @@ __device__ __forceinline__ float surface_ratio(float2 slope, float dx, float dy)
     return 1.f / fminf(1.25f, fmaxf(0.75f, 1.f - slope.x*dx - slope.y*dy));
 }
 
-template<bool count_touches, bool evidence = false, bool surface = false>
+template<bool subtiles, bool count_touches, bool evidence = false, bool surface = false>
 __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, int *last, int *touches,
                           float *mass, const float2 *slopes=nullptr, float *second=nullptr) {
     __shared__ float2 plane[surface ? threads : 1];
+    __shared__ unsigned overlap[subtiles ? threads : 1];
     float moment = 0.f;
     __shared__ Batch batch;
     const int lane = threadIdx.x;
@@ -94,11 +119,13 @@ __global__ void composite(Scene s, int h, int w, float4 *image, float *trans, in
         const int count = min(threads, r.y - base);
         if (lane < count) {
             batch.load(s, lane, base + lane);
+            if (subtiles) overlap[lane] = subtile_mask(batch.center[lane], batch.conic[lane]);
             if (surface) plane[lane] = slopes[batch.id[lane]];
         }
         __syncthreads();
         if (!done) {
             for (int j = 0; j < count; ++j) {
+                if (subtiles && !(overlap[j] & (1u << (lane / 32)))) continue;
                 const float3 p = batch.center[j];
                 const float a = fminf(cap, opacity_at(p.x - x, p.y - y, batch.conic[j], p.z));
                 if (a < cutoff) continue;
@@ -139,7 +166,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-template<bool mapping, bool surface = false>
+template<bool subtiles, bool mapping, bool surface = false>
 __global__ void composite_vjp(
     Scene s, int h, int w, const float *trans, const int *last,
     const float4 *grad_image, const float *grad_alpha,
@@ -147,6 +174,7 @@ __global__ void composite_vjp(
     const float2 *slopes=nullptr, float2 *dslopes=nullptr, const float *grad_second=nullptr
 ) {
     __shared__ float2 plane[surface ? threads : 1];
+    __shared__ unsigned overlap[subtiles ? threads : 1];
     __shared__ Batch batch;
     const int lane = threadIdx.x;
     const int x = blockIdx.x * side + lane % side;
@@ -172,10 +200,12 @@ __global__ void composite_vjp(
         __syncthreads();
         if (lane < count) {
             batch.load(s, lane, end - 1 - lane);
+            if (subtiles) overlap[lane] = subtile_mask(batch.center[lane], batch.conic[lane]);
             if (surface) plane[lane] = slopes[batch.id[lane]];
         }
         __syncthreads();
         for (int j = max(0, end - 1 - warp_last); j < count; ++j) {
+            if (subtiles && !(overlap[j] & (1u << (lane / 32)))) continue;
             const float3 p = batch.center[j];
             const float3 c = batch.conic[j];
             const float dx = p.x - x, dy = p.y - y;
@@ -378,6 +408,7 @@ const float2 *slope_data(const Tensor &slopes, const Tensor &xy) {
     return reinterpret_cast<const float2 *>(slopes.data_ptr<float>());
 }
 
+template<bool subtiles>
 std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
                             const Tensor &xy, const Tensor &conics, const Tensor &features,
                             const Tensor &opacity, bool visibility, bool evidence = false,
@@ -390,7 +421,7 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
     if (slopes.defined()) {
         auto second = moments ? at::empty_like(trans) : at::empty({0}, xy.options());
-        composite<false,false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        composite<subtiles,false,false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
             s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
             last.data_ptr<int>(),nullptr,nullptr,slope_data(slopes,xy),
             moments ? second.data_ptr<float>() : nullptr);
@@ -399,7 +430,7 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
     }
     if (visibility) {
         auto touched = at::zeros({s.points}, ids.options());
-        composite<true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        composite<subtiles,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
             s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
             last.data_ptr<int>(),touched.data_ptr<int>(),nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -407,13 +438,13 @@ std::vector<Tensor> forward(int64_t h, int64_t w, const Tensor &ids, const Tenso
     }
     if (evidence) {
         auto mass = at::zeros({s.points}, xy.options());
-        composite<false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        composite<subtiles,false,true><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
             s,h,w,reinterpret_cast<float4 *>(img.data_ptr<float>()),trans.data_ptr<float>(),
             last.data_ptr<int>(),nullptr,mass.data_ptr<float>());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {img, trans, mass};
     }
-    composite<false><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    composite<subtiles,false><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, reinterpret_cast<float4 *>(img.data_ptr<float>()),
         trans.data_ptr<float>(), last.data_ptr<int>(), nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -428,11 +459,30 @@ __device__ int patch_at(int p, int size, int patches) {
     return ((2LL * p + 1) * patches) / (2LL * size);
 }
 
+// Per-view region labels are local patch indices, never persistent IDs.
+// Reserve a small histogram per splat, aggregating the same label across
+// all tiles. A full histogram is treated as ambiguous by the caller.
+constexpr int region_slots = 8;
+
+__device__ void vote_region(int g, int label, float mass, int *groups, float *scores) {
+    if (label < 0) return;
+    for (int slot = 0; slot < region_slots; ++slot) {
+        const int i = g * region_slots + slot;
+        const int old = atomicCAS(groups + i, -1, label);
+        if (old == -1 || old == label) {
+            atomicAdd(scores + i, mass);
+            return;
+        }
+    }
+}
+
+template<bool measure_confidence>
 __global__ void accumulate_features(Scene s, int h, int w, const float *depth,
                                     int gh, int gw, const float *grid,
-                                    float *sums, float *weights) {
+                                    float *sums, float *weights, const int *labels,
+                                    int *groups, float *scores, float *confidence) {
     __shared__ Batch batch;
-    // A 16x16 tile normally touches at most 3x3 UniDepth patches. Use
+    // A 16x16 tile normally touches at most 3x3 feature patches. Use
     // smaller batches for finer grids to keep shared memory bounded.
     constexpr int capacity = threads * 9;
     __shared__ float votes[capacity];
@@ -449,11 +499,15 @@ __global__ void accumulate_features(Scene s, int h, int w, const float *depth,
     const float d = x < w && y < h ? depth[y * w + x] : 0.f;
     bool done = !(d > 0.f && isfinite(d));
     const float inv_tol = 1.f / (0.03f + 0.06f * d);
+    const float reliability = !measure_confidence && confidence && !done
+        ? confidence[y * w + x] : 1.f;
+    float supported = 0.f;
     float t = 1.f;
     for (int base = r.x; base < r.y; ) {
         if (!__syncthreads_count(!done)) break;
         const int count = min(min(threads, capacity / patches), r.y - base);
-        for (int k = lane; k < count * patches; k += threads) votes[k] = 0.f;
+        if (!measure_confidence)
+            for (int k = lane; k < count * patches; k += threads) votes[k] = 0.f;
         if (lane < count) batch.load(s, lane, base + lane);
         __syncthreads();
         if (!done) {
@@ -471,12 +525,23 @@ __global__ void accumulate_features(Scene s, int h, int w, const float *depth,
                 const float z = batch.feature[j].w;
                 const float residual = (d - z) * inv_tol;
                 const float q = 1.f - residual * residual;
-                if (z > 0.f && q > 0.f)
-                    atomicAdd(&votes[j * patches + patch], t * a * q * q);
+                if (measure_confidence) {
+                    // One minus the clipped second moment around the observed
+                    // surface. Far tails cannot dominate the estimate. An
+                    // inconsistent occluder still consumes transmittance.
+                    if (z > 0.f)
+                        supported += t * a * fmaxf(0.f, 1.f - 0.25f * residual * residual);
+                } else if (z > 0.f && q > 0.f) {
+                    atomicAdd(&votes[j * patches + patch], reliability * t * a * q * q);
+                }
                 t = next;
             }
         }
         __syncthreads();
+        if (measure_confidence) {
+            base += count;
+            continue;
+        }
         // One warp per splat, two channels per lane. Flush once per tile
         // instead of making 64 global atomic updates per contributing pixel.
         const int c = lane % 32;
@@ -490,6 +555,8 @@ __global__ void accumulate_features(Scene s, int h, int w, const float *depth,
                 const float v = grid[cell * channels + c + 32];
                 if (!__all_sync(mask, isfinite(u) && isfinite(v))) continue;
                 if (!__any_sync(mask, u != 0.f || v != 0.f)) continue;
+                if (c == 0 && labels)
+                    vote_region(batch.id[j], labels[cell], vote, groups, scores);
                 lo += vote * u;
                 hi += vote * v;
                 total += vote;
@@ -503,11 +570,14 @@ __global__ void accumulate_features(Scene s, int h, int w, const float *depth,
         }
         base += count;
     }
+    if (measure_confidence && x < w && y < h)
+        confidence[y * w + x] = fminf(1.f, supported / fmaxf(1.f - t, cutoff));
 }
 
-std::vector<Tensor> features(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
+std::vector<Tensor> feature_evidence(int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
                              const Tensor &xy, const Tensor &z, const Tensor &conics,
-                             const Tensor &opacity, const Tensor &depth, const Tensor &grid) {
+                             const Tensor &opacity, const Tensor &depth, const Tensor &grid,
+                             const Tensor &labels, bool use_confidence) {
     check(z, xy, at::kFloat);
     check(depth, xy, at::kFloat);
     check(grid, xy, at::kFloat);
@@ -524,17 +594,40 @@ std::vector<Tensor> features(int64_t h, int64_t w, const Tensor &ids, const Tens
     auto s = scene(h, w, ids, bins, xy, conics, rgbz, opacity);
     auto sums = at::zeros({s.points, channels}, xy.options());
     auto weights = at::zeros({s.points}, xy.options());
+    const bool use_regions = labels.defined() && labels.numel() > 0;
+    Tensor groups, scores;
+    if (use_regions) {
+        check(labels, xy, at::kInt);
+        TORCH_CHECK(labels.dim() == 2 && labels.size(0) == grid.size(0) &&
+                    labels.size(1) == grid.size(1), "Expected one label per feature patch");
+        groups = at::full({s.points, region_slots}, -1, labels.options());
+        scores = at::zeros({s.points, region_slots}, xy.options());
+    }
     if (s.points && s.intersections) {
         const dim3 tiles((w + side - 1) / side, (h + side - 1) / side);
-        accumulate_features<<<tiles, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        Tensor confidence;
+        if (use_confidence) {
+            // Empty tiles contain no features and are skipped by both passes.
+            confidence = at::empty_like(depth);
+            accumulate_features<true><<<tiles, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+                s, h, w, depth.data_ptr<float>(), grid.size(0), grid.size(1), nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, confidence.data_ptr<float>());
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        accumulate_features<false><<<tiles, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
             s, h, w, depth.data_ptr<float>(), grid.size(0), grid.size(1), grid.data_ptr<float>(),
-            sums.data_ptr<float>(), weights.data_ptr<float>());
+            sums.data_ptr<float>(), weights.data_ptr<float>(),
+            use_regions ? labels.data_ptr<int>() : nullptr,
+            use_regions ? groups.data_ptr<int>() : nullptr,
+            use_regions ? scores.data_ptr<float>() : nullptr,
+            use_confidence ? confidence.data_ptr<float>() : nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
+    if (use_regions) return {sums, weights, groups, scores};
     return {sums, weights};
 }
 
-template<bool mapping, bool surface=false>
+template<bool subtiles, bool mapping, bool surface=false>
 std::vector<Tensor> backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
@@ -565,7 +658,7 @@ std::vector<Tensor> backward(
         check(grad_second,xy,at::kFloat);
         TORCH_CHECK(grad_second.sizes() == trans.sizes(), "Expected HxW second moment gradient");
     }
-    composite_vjp<mapping,surface><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    composite_vjp<subtiles,mapping,surface><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, trans.data_ptr<float>(), last.data_ptr<int>(),
         reinterpret_cast<const float4 *>(grad_image.data_ptr<float>()), grad_alpha.data_ptr<float>(),
         reinterpret_cast<float2 *>(dxy.data_ptr<float>()),
@@ -581,13 +674,13 @@ std::vector<Tensor> backward(
     return {dxy, dc, df};
 }
 
-template<bool mapping>
+template<bool subtiles, bool mapping>
 std::vector<Tensor> standard_backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
     const Tensor &grad_image, const Tensor &grad_alpha
 ) {
-    return backward<mapping>(ids,bins,xy,conics,features,opacity,trans,last,grad_image,grad_alpha);
+    return backward<subtiles,mapping>(ids,bins,xy,conics,features,opacity,trans,last,grad_image,grad_alpha);
 }
 
 // q = normalize([1, delta[:3]/2]). The map's quaternions are unit wxyz.
@@ -866,33 +959,45 @@ std::vector<Tensor> normalized_loss(const Tensor &image, const Tensor &alpha,
     return {partials.sum(0), grad, ga};
 }
 
+template<bool subtiles>
+void bind_raster(pybind11::module_ &m) {
+    m.def("evidence", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward<subtiles>(h,w,ids,bins,xy,conics,features,opacity,false,true);
+    });
+    m.def("forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward<subtiles>(h,w,ids,bins,xy,conics,features,opacity,false);
+    });
+    m.def("visibility", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
+        return forward<subtiles>(h,w,ids,bins,xy,conics,features,opacity,true)[0];
+    });
+    m.def("surface_forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
+          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity,
+          const Tensor &slopes,bool moments) {
+        return forward<subtiles>(h,w,ids,bins,xy,conics,features,opacity,false,false,slopes,moments);
+    });
+    m.def("surface_backward", &backward<subtiles,true,true>);
+    m.def("backward", &standard_backward<subtiles,false>);
+    m.def("mapping_backward", &standard_backward<subtiles,true>);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("normalized_loss", &normalized_loss);
     m.def("filtered_intersections", &filtered_intersections);
-    m.def("evidence", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
-          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
-        return forward(h,w,ids,bins,xy,conics,features,opacity,false,true);
+    bind_raster<false>(m);
+    auto tiled = m.def_submodule("subtiles");
+    bind_raster<true>(tiled);
+    m.def("features", [](int64_t h, int64_t w, const Tensor &ids, const Tensor &bins,
+          const Tensor &xy, const Tensor &z, const Tensor &conics, const Tensor &opacity,
+          const Tensor &depth, const Tensor &grid) {
+        return feature_evidence(h,w,ids,bins,xy,z,conics,opacity,depth,grid,Tensor(),false);
     });
-    m.def("features", &features);
+    m.def("feature_evidence", &feature_evidence);
     m.def("projection_backward", &projection_backward);
-    m.def("forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
-          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
-        return forward(h,w,ids,bins,xy,conics,features,opacity,false);
-    });
-    m.def("visibility", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
-          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity) {
-        return forward(h,w,ids,bins,xy,conics,features,opacity,true)[0];
-    });
-    m.def("surface_forward", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
-          const Tensor &xy,const Tensor &conics,const Tensor &features,const Tensor &opacity,
-          const Tensor &slopes,bool moments) {
-        return forward(h,w,ids,bins,xy,conics,features,opacity,false,false,slopes,moments);
-    });
-    m.def("surface_backward", &backward<true,true>);
-    m.def("backward", &standard_backward<false>);
-    m.def("mapping_backward", &standard_backward<true>);
     m.def("pose_forward", &pose_forward);
     m.def("pose_backward", &pose_backward);
 }

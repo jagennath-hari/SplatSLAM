@@ -40,6 +40,13 @@ def _filter_tiles():
     return "tiles" in os.getenv("SPLAT_EXPERIMENTS", "").split(",")
 
 
+def _raster_backend():
+    """Select warp filtering independently of pre-sort tile filtering."""
+    import _splatslam_rgbd as cuda
+
+    return cuda.subtiles if "subtiles" in os.getenv("SPLAT_EXPERIMENTS", "").split(",") else cuda
+
+
 def _bins(xy, sort_depth, radii, hits, height, width, conics=None, opacity=None):
     nx, ny = (width + 15) // 16, (height + 15) // 16
     if opacity is not None and _filter_tiles():
@@ -100,14 +107,12 @@ def _project_tiles(model, camera, near_plane):
 @torch.no_grad()
 def raster_evidence(model, camera, near_plane):
     """Return keyframe alpha, normalized axial depth and per-Gaussian visible mass."""
-    import _splatslam_rgbd as cuda
-
     h, w, ids, bins, xy, z, conics = _project_tiles(model, camera, near_plane)
     if ids is None:
         return xy.new_zeros(h, w), xy.new_zeros(h, w), xy.new_zeros(len(xy))
     features = xy.new_zeros(len(xy), 4)
     features[:, 3] = z.view(-1)
-    image, trans, mass = cuda.evidence(
+    image, trans, mass = _raster_backend().evidence(
         h, w, ids, bins, xy, conics, features, model.opacities.sigmoid()
     )
     alpha = 1 - trans
@@ -115,33 +120,43 @@ def raster_evidence(model, camera, near_plane):
 
 
 @torch.no_grad()
-def raster_features(model, camera, near_plane, depth, grid):
-    """Sum patch features and their depth-consistent alpha*T mass per Gaussian."""
+def raster_features(model, camera, near_plane, depth, grid, *, labels=None, confidence=False):
+    """Accumulate features and optionally a sparse histogram of visible patch groups."""
     import _splatslam_rgbd as cuda
 
     xyz = model.means
     if len(xyz):
         h, w, ids, bins, xy, z, conics = _project_tiles(model, camera, near_plane)
         if ids is not None:
-            sums, weights = cuda.features(
-                h, w, ids, bins, xy, z, conics, model.opacities.sigmoid(), depth, grid
+            args = h, w, ids, bins, xy, z, conics, model.opacities.sigmoid(), depth, grid
+            if labels is None and not confidence:
+                return tuple(cuda.features(*args))
+            groups = (
+                labels.to(torch.int32).contiguous()
+                if labels is not None
+                else xyz.new_empty(0, dtype=torch.int32)
             )
-            return sums, weights
-    return xyz.new_zeros(len(xyz), 64), xyz.new_zeros(len(xyz))
+            return tuple(cuda.feature_evidence(*args, groups, confidence))
+    empty = xyz.new_zeros(len(xyz), 64), xyz.new_zeros(len(xyz))
+    if labels is None:
+        return empty
+    return (*empty, xyz.new_empty((len(xyz), 0), dtype=torch.int32), xyz.new_empty((len(xyz), 0)))
 
 
 @torch.no_grad()
 def raster_visibility(model, camera, near_plane):
     """Boolean contribution per splat before the pixel becomes half opaque."""
-    import _splatslam_rgbd as cuda
-
     xyz = model.means
     h, w, ids, bins, xy, _, conics = _project_tiles(model, camera, near_plane)
     if ids is None:
         return xyz.new_zeros(len(xyz), dtype=torch.bool)
-    return cuda.visibility(
-        h, w, ids, bins, xy, conics, xyz.new_zeros(len(xyz), 4), model.opacities.sigmoid()
-    ).bool()
+    return (
+        _raster_backend()
+        .visibility(
+            h, w, ids, bins, xy, conics, xyz.new_zeros(len(xyz), 4), model.opacities.sigmoid()
+        )
+        .bool()
+    )
 
 
 class _TrackingRaster(torch.autograd.Function):
@@ -150,11 +165,11 @@ class _TrackingRaster(torch.autograd.Function):
         ctx, xy, sort_depth, radii, conics, hits, features, opacity, height, width, mapping
     ):
         ctx.mapping = mapping
-        import _splatslam_rgbd as cuda
+        ctx.backend = _raster_backend()
 
         ids, bins = _bins(xy, sort_depth, radii, hits, height, width, conics, opacity)
         if ids is not None:
-            image, transmittance, last = cuda.forward(
+            image, transmittance, last = ctx.backend.forward(
                 height, width, ids, bins, xy, conics, features, opacity
             )
             ctx.save_for_backward(ids, bins, xy, conics, features, opacity, transmittance, last)
@@ -164,7 +179,7 @@ class _TrackingRaster(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_image, grad_alpha):
-        import _splatslam_rgbd as cuda
+        cuda = ctx.backend
 
         tensors = ctx.saved_tensors
         grad_opacity = None
@@ -216,12 +231,12 @@ class _SurfaceRaster(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, xy, conics, features, opacity, slopes, ids, bins, h, w, moments):
-        import _splatslam_rgbd as cuda
+        ctx.backend = _raster_backend()
 
         if ids is None:
             ctx.save_for_backward(xy, conics, features, opacity, slopes)
             return xy.new_zeros(h, w, 4), xy.new_zeros(h, w), xy.new_zeros(h, w)
-        image, trans, last, second = cuda.surface_forward(
+        image, trans, last, second = ctx.backend.surface_forward(
             h, w, ids, bins, xy, conics, features, opacity, slopes, moments
         )
         ctx.save_for_backward(ids, bins, xy, conics, features, opacity, trans, last, slopes)
@@ -229,7 +244,7 @@ class _SurfaceRaster(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_image, grad_alpha, grad_second):
-        import _splatslam_rgbd as cuda
+        cuda = ctx.backend
 
         tensors = ctx.saved_tensors
         if len(tensors) == 5:

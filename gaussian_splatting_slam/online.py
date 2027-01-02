@@ -10,7 +10,7 @@ import torch
 from nerfstudio.data.scene_box import SceneBox
 from nerfstudio.models.splatfacto import RGB2SH
 
-from . import map_policy, opacity
+from . import appearance, map_policy, opacity
 from .joint_raster import render_joint
 from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
@@ -45,7 +45,7 @@ def candidates(camera, batch, rendered=None, stride=8):
 
 
 @torch.no_grad()
-def keyframe_seeds(camera, batch, initial, *, evidence=None, anchors=None):
+def keyframe_seeds(camera, batch, initial, *, evidence=None, anchors=None, inverse_exposure=False):
     """Sample the full predicted RGB-D keyframe using MonoGS TUM ratios."""
     depth = batch["depth_image"][..., 0]
     rgb = batch["image"].float() / 255
@@ -63,11 +63,15 @@ def keyframe_seeds(camera, batch, initial, *, evidence=None, anchors=None):
     y = (v - camera.cy.item()) * z / camera.fy.item()
     pose = camera.camera_to_worlds[0]
     xyz = torch.stack((x, -y, -z), dim=1) @ pose[:, :3].T + pose[:, 3]
-    color = apply_exposure(rgb[v, u], batch.get("exposure")).clamp(0, 1)
+    if inverse_exposure:
+        colors = appearance.inverse_seed_colors(rgb[v, u], batch.get("exposure"))
+    else:
+        color = apply_exposure(rgb[v, u], batch.get("exposure")).clamp(0, 1)
+        colors = (255 * color).byte()
     # Irregular samples have no insertion grid to bound the neighbor estimate.
     fallback = ((z / camera.fx.item()).log()[:, None]).expand(-1, 3)
     scales = torch.full_like(fallback, torch.inf) if count >= 4 else fallback
-    return xyz, (255 * color).byte(), scales
+    return xyz, colors, scales
 
 
 @torch.no_grad()
@@ -229,6 +233,7 @@ class OnlineMapper:
                 self.model is None,
                 evidence=evidence if coverage else None,
                 anchors=anchors,
+                inverse_exposure="inverse-seeds" in self.experiments,
             )
             if coverage and len(points):
                 fresh = map_policy.new_voxels(self.model.means, points)
@@ -686,4 +691,10 @@ class OnlineMapper:
             stats["active_keyframes"] = [s["frame_index"] for _, s in reversed(self.window)]
         if adjustment is not None:
             stats["keyframe_updates"] = adjustment.finish()
+        if "color-refine" in self.experiments:
+            attempted = keyframe and len(self.window) >= 3
+            accepted = attempted and appearance.refine_colors(
+                self.model, self.window, self.near_plane, render_joint
+            )
+            stats.update(color_refine_attempted=int(attempted), color_refine_accepted=int(accepted))
         return stats
