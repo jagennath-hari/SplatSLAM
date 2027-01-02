@@ -3,17 +3,20 @@
 import torch
 import torch.nn.functional as F
 
+from .sh2 import basis2
 from .tracking_raster import _project_tiles, _raster_backend
 
 DC = 0.28209479177387814
 L1 = 0.4886025119029199
 
 
-def _basis(means, center):
+def _basis(means, center, quadratic=False):
     # Match gsplat's first-order real SH convention. Treat directions as
     # constants during joint refinement, as in the frozen-map pose tracker.
-    x, y, z = F.normalize((means - center).detach(), dim=-1).unbind(-1)
-    return L1 * torch.stack((-y, z, -x), dim=-1)
+    direction = F.normalize((means - center).detach(), dim=-1)
+    x, y, z = direction.unbind(-1)
+    first = L1 * torch.stack((-y, z, -x), dim=-1)
+    return torch.cat((first, basis2(direction)), dim=-1) if quadratic else first
 
 
 def _colors(dc, sh, basis):
@@ -23,8 +26,9 @@ def _colors(dc, sh, basis):
     return rgb.clamp_min(0)
 
 
-def directional_rgb(model, center):
-    return _colors(model.features_dc, model.features_rest[:, :3], _basis(model.means, center))
+def directional_rgb(model, center, *, quadratic=False):
+    basis = _basis(model.means, center, quadratic)
+    return _colors(model.features_dc, model.features_rest[:, : basis.shape[1]], basis)
 
 
 def _step(rows, bases, rest):
@@ -38,8 +42,8 @@ def _step(rows, bases, rest):
     if not bases or len(bases) < 3:
         return offset / DC, rest
 
-    # Three fit cameras cannot reliably constrain three slopes plus DC.
-    # Fit only the first-order component along the observed angular baseline.
+    # Three fit cameras cannot reliably constrain every slope plus DC.
+    # Fit one regularized direction in the selected SH basis per update.
     # Center the basis to keep the slope orthogonal to the mean color change.
     axis = bases[-1] - bases[0]
     span = axis.norm(dim=1, keepdim=True)
@@ -55,8 +59,9 @@ def _step(rows, bases, rest):
     eligible = (weight.amin(0) >= 0.1) & (span > 0.05) & (slope.abs().amax(1, True) > 0.01)
     change = axis[..., None] * slope.clamp(-0.04, 0.04)[:, None, :]
     proposal = rest + change
-    # Limit extrapolation in unobserved directions to ~0.06 RGB/channel.
-    proposal = proposal / (proposal.norm(dim=1, keepdim=True) / 0.12).clamp_min(1)
+    # Bound extrapolation to 0.06 RGB/channel, including degree two.
+    radius = 0.075 if rest.shape[1] == 8 else 0.12
+    proposal = proposal / (proposal.norm(dim=1, keepdim=True) / radius).clamp_min(1)
     proposal = torch.where(eligible[..., None], proposal, rest)
     offset = offset - (mean_basis[..., None] * (proposal - rest)).sum(1)
     return offset / DC, proposal
@@ -71,7 +76,7 @@ def _render(projection, opacity, rgb):
 
 
 @torch.no_grad()
-def refine(model, window, near_plane, *, directional=False):
+def refine(model, window, near_plane, *, directional=False, quadratic=False):
     """Fit observed RGB on reliable depth support and veto on another view."""
     import _splatslam_rgbd as cuda
 
@@ -79,7 +84,8 @@ def refine(model, window, near_plane, *, directional=False):
     if len(window) < 3:
         return stats
     stats["color_ls_attempted"] = 1
-    dc, rest = model.features_dc, model.features_rest[:, :3]
+    directional = directional or quadratic
+    dc, rest = model.features_dc, model.features_rest[:, : 8 if quadratic else 3]
     opacity = model.opacities.sigmoid()
     rows, bases, checks = [], [], []
     # Hold back the penultimate keyframe. Check that the newest keyframe,
@@ -89,7 +95,11 @@ def refine(model, window, near_plane, *, directional=False):
         projection = _project_tiles(model, camera, near_plane)
         if projection[2] is None:
             return stats
-        basis = _basis(model.means, camera.camera_to_worlds[0, :3, 3]) if directional else None
+        basis = (
+            _basis(model.means, camera.camera_to_worlds[0, :3, 3], quadratic)
+            if directional
+            else None
+        )
         args, image, alpha = _render(projection, opacity, _colors(dc, rest, basis))
         target = sample["image"].float() / 255
         depth = sample["depth_image"][..., 0]
@@ -120,6 +130,8 @@ def refine(model, window, near_plane, *, directional=False):
         dc.copy_(new_dc)
         if directional:
             stats["sh_updated"] = int((proposal != rest).flatten(1).any(dim=1).sum())
+            if quadratic:
+                stats["sh2_updated"] = int((proposal[:, 3:] != rest[:, 3:]).flatten(1).any(1).sum())
             rest.copy_(proposal)
         stats["color_ls_accepted"] = 1
     return stats

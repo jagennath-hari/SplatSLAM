@@ -1,5 +1,7 @@
 """Optional geometric opacity and transmittance-aware RGB-D densification."""
 
+import math
+
 import torch
 from torch.nn.functional import softplus
 
@@ -21,6 +23,29 @@ def half_logit(logit):
     """Split optical thickness in two, avoiding cancellation at small opacity."""
     # sigmoid(child) = 1 - sqrt(1 - sigmoid(parent)).
     return logit - softplus(0.5 * softplus(logit))
+
+
+def brush_children(extra, count, scales, axes):
+    """Brush's symmetric three-axis split, without its screen-extent cap.
+
+    The mapper retains only a scalar projected radius. Brush's screen
+    cap requires the normalized bounding box extent along each axis.
+    See ArthurBrussee/brush@532458c, crates/brush-train/src/train.rs.
+    """
+    power = 1 / math.sqrt(2)
+    variance = scales.square()
+    ratio = variance / variance.amax(1, keepdim=True).clamp_min(1e-30)
+    width = 1 - (1 - power) * ratio
+    local = scales * (1 - width.square()).clamp_min(0).sqrt()
+    shift = torch.bmm(axes, local.unsqueeze(-1)).squeeze(-1)
+    extra["means"][:count] -= shift
+    extra["means"][count:] += shift
+    extra["scales"] += width.log().repeat(2, 1)
+    for name in ("opacities", "geometry_logits"):
+        if name in extra:
+            # 1 - (1 - alpha)^power, using optical thickness for stability.
+            child = -torch.expm1(-power * softplus(extra[name][:count]))
+            extra[name].copy_(torch.logit(child, eps=1 / 255).repeat(2, 1))
 
 
 def split_children(extra, count, scales, axes, *, major=None):

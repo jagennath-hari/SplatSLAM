@@ -7,7 +7,7 @@ from gsplat._torch_impl import quat_to_rotmat
 from scipy.spatial import cKDTree
 
 from .map_policy import retention_score
-from .opacity import split_children
+from .opacity import brush_children, split_children
 from .tracking_raster import constants
 
 
@@ -70,7 +70,9 @@ class DensityControl:
         conservative=False,
         transmit=False,
         structure=False,
+        brush=False,
     ):
+        self.brush = brush
         self.transmit = transmit
         self.native = native
         self.conservative = conservative
@@ -232,12 +234,16 @@ class DensityControl:
         if len(active) > slots:
             active = active[score[active].topk(slots).indices]
         self.stats[:, :3].zero_()
-        # MonoGS scales the configured extent by the six-metre scene radius.
-        boundary = (0.3 if initial else 0.01) * (6 if self.native else 1)
-        large = size[active] > boundary
-        if self.detail is not None:
-            large |= variation[active] > 0.1
-        split, clone = active[large], active[~large]
+        if self.brush:
+            # All selected rows split, including small high-gradient splats.
+            split, clone = active, active[:0]
+        else:
+            # MonoGS scales the configured extent by the six-metre scene radius.
+            boundary = (0.3 if initial else 0.01) * (6 if self.native else 1)
+            large = size[active] > boundary
+            if self.detail is not None:
+                large |= variation[active] > 0.1
+            split, clone = active[large], active[~large]
         keep[split] = False
         # Parents are retired only when both children fit in the map.
         source = torch.cat((split, split, clone))
@@ -251,7 +257,9 @@ class DensityControl:
         if n:
             scales = model.scales[split].exp()
             axes = quat_to_rotmat(torch.nn.functional.normalize(model.quats[split]))
-            if self.detail is not None:
+            if self.brush:
+                brush_children(extra, n, scales, axes)
+            elif self.detail is not None:
                 major = torch.where(variation[split] > 0.1, axis[split], scales.argmax(1))
                 split_children(extra, n, scales, axes, major=major[:, None])
             elif self.transmit:
@@ -268,7 +276,7 @@ class DensityControl:
                 shift = direction * (size[split, None] * 0.5)
                 extra["means"][:n] += shift
                 extra["means"][n : 2 * n] -= shift
-            if not self.transmit and self.detail is None:
+            if not self.brush and not self.transmit and self.detail is None:
                 extra["scales"][: 2 * n] -= math.log(1.6)
         result = keep, extra, len(clone), n, pruned
         return (*result, source) if return_parents else result

@@ -181,6 +181,9 @@ class OnlineMapper:
         self.model = None
         self.support = self.conflicts = None
         self.config = deepcopy(MetricMethod.config)
+        if "quadratic-sh" in self.experiments:
+            # The color solver gates its own updates by angular support.
+            self.config.pipeline.model.sh_degree_interval = 1
         if keyframe_mode:
             self.config.pipeline.model.background_color = "black"
             self.config.pipeline.model.depth_loss_weight = 0.1
@@ -313,6 +316,7 @@ class OnlineMapper:
                     conservative="prune" in self.experiments,
                     transmit="transmit" in self.experiments,
                     structure="structure-split" in self.experiments,
+                    brush="brush-split" in self.experiments,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
@@ -619,7 +623,7 @@ class OnlineMapper:
         else:
             added, removed = self.extend(camera, batch)
         if self.keyframe_mode:
-            # Optional first-order coefficients have their own keyframe solver.
+            # Optional directional coefficients have their own keyframe solver.
             self.model.features_rest.requires_grad_(False)
             if not self.rgbd_preset:
                 keyframe = self._select_keyframe(camera, batch)
@@ -730,7 +734,11 @@ class OnlineMapper:
         if self.sampling_floor is not None and keyframe:
             supported, _ = observation_masks(self.model.means.detach(), camera, batch)
             stats["mip_adjusted"] = self.sampling_floor.apply(self.model, camera, supported)
-        if self.experiments & {"color-ls", "selective-sh"} and keyframe and len(self.window) >= 3:
+        if (
+            self.experiments & {"color-ls", "selective-sh", "quadratic-sh"}
+            and keyframe
+            and len(self.window) >= 3
+        ):
             from .color_solve import refine
 
             stats.update(
@@ -739,6 +747,7 @@ class OnlineMapper:
                     self.window,
                     self.near_plane,
                     directional="selective-sh" in self.experiments,
+                    quadratic="quadratic-sh" in self.experiments,
                 )
             )
         if "color-refine" in self.experiments:
