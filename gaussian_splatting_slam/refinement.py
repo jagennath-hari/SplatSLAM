@@ -24,10 +24,53 @@ def adaptive_scales(points, depth, grid_scales):
     return torch.minimum((spacing2 * factor).log()[:, None] * 0.5, grid_scales)
 
 
+def axis_detail(model, view, sample):
+    """Estimate luminance variation along each projected one-sigma axis.
+
+    Pull central differences back through the perspective Jacobian. Ignore
+    depth discontinuities so a foreground silhouette cannot split a surface
+    behind it. Input coordinates use Nerfstudio's camera convention.
+    """
+    depth = sample["depth_image"][..., 0]
+    h, w = depth.shape
+    if min(h, w) < 3:
+        return torch.zeros_like(model.scales)
+    x, y = model.xys.round().long().unbind(1)
+    inside = (x > 0) & (x < w - 1) & (y > 0) & (y < h - 1)
+    x, y = x.clamp(1, w - 2), y.clamp(1, h - 2)
+    center = depth[y, x]
+    pose = view.camera_to_worlds[0, :3]
+    z = ((pose[:, 3] - model.means) * pose[:, 2]).sum(1)
+    valid = inside & (model.radii.flatten() > 2) & (center > 0) & (z > 0)
+    valid &= (center - z).abs() < 0.03 + 0.06 * center
+    gray = sample["image"].float().mean(-1) / 255
+    dx = (gray[y, x + 1] - gray[y, x - 1]) * 0.5
+    dy = (gray[y + 1, x] - gray[y - 1, x]) * 0.5
+    for other in (depth[y, x - 1], depth[y, x + 1], depth[y - 1, x], depth[y + 1, x]):
+        valid &= (other > 0) & ((other - center).abs() < 0.03 + 0.04 * center)
+    dz = dx * (x - view.cx.squeeze()) + dy * (y - view.cy.squeeze())
+    grad = torch.stack((view.fx.squeeze() * dx, -view.fy.squeeze() * dy, dz), 1)
+    world = grad @ pose[:, :3].T
+    axes = quat_to_rotmat(torch.nn.functional.normalize(model.quats))
+    local = torch.bmm(world[:, None], axes).squeeze(1)
+    detail = local.abs() * model.scales.exp() / z.clamp_min(0.2)[:, None]
+    return torch.where(valid[:, None], detail.clamp_max(1), 0)
+
+
 class DensityControl:
     """Collect per-Gaussian screen gradients over the actual mapping views."""
 
-    def __init__(self, points, densify, prune, *, native=False, conservative=False, transmit=False):
+    def __init__(
+        self,
+        points,
+        densify,
+        prune,
+        *,
+        native=False,
+        conservative=False,
+        transmit=False,
+        structure=False,
+    ):
         self.transmit = transmit
         self.native = native
         self.conservative = conservative
@@ -35,14 +78,18 @@ class DensityControl:
         self.prune = prune
         # Gradient sum, view count, max radius, birth step and last visible step.
         self.stats = points.new_zeros(len(points), 5)
+        self.detail = points.new_zeros(len(points), 3) if structure else None
+        self.detail_step = -15
 
     def resize(self, keep, count, step):
         new = self.stats.new_zeros(count, 5)
         new[:, 3:] = step
         self.stats = torch.cat((self.stats[keep], new))
+        if self.detail is not None:
+            self.detail = torch.cat((self.detail[keep], new[:, :3]))
 
     @torch.no_grad()
-    def observe(self, model, step, height, width, depth_xy):
+    def observe(self, model, step, height, width, depth_xy, *, view=None, sample=None):
         xy, radii = model.xys, model.radii.flatten()
         if xy.grad is None:
             return
@@ -54,6 +101,14 @@ class DensityControl:
         if depth_xy is not None and depth_xy.grad is not None:
             total = total + depth_xy.grad
         grad = (total * constants((width * 0.5, height * 0.5), xy.device)).norm(dim=-1)
+        if hasattr(xy, "_absgrad"):
+            # The signed gradient still sets the floor. A fourfold excess
+            # of per-pixel variation indicates strong opposing residuals.
+            grad = torch.maximum(grad, 0.25 * xy._absgrad)
+        # Analyze the most recent view once per 15 updates, not every replay.
+        if self.detail is not None and step - self.detail_step >= 15:
+            self.detail = torch.maximum(self.detail, axis_detail(model, view, sample))
+            self.detail_step = step
         self.stats[:, 0] += torch.where(visible, grad, 0.0)
         self.stats[:, 1] += visible
         self.stats[:, 2] = torch.maximum(self.stats[:, 2], radii.float())
@@ -117,6 +172,10 @@ class DensityControl:
         """
         gradient, views, radius, birth, _ = self.stats.unbind(1)
         score = gradient / views.clamp_min(1)
+        if self.detail is not None:
+            variation, axis = self.detail.max(1)
+            score = score * (1 + variation)
+            self.detail.zero_()
         size = model.scales.exp().amax(dim=1)
         keep = torch.ones_like(views, dtype=torch.bool)
         if self.prune:
@@ -176,6 +235,8 @@ class DensityControl:
         # MonoGS scales the configured extent by the six-metre scene radius.
         boundary = (0.3 if initial else 0.01) * (6 if self.native else 1)
         large = size[active] > boundary
+        if self.detail is not None:
+            large |= variation[active] > 0.1
         split, clone = active[large], active[~large]
         keep[split] = False
         # Parents are retired only when both children fit in the map.
@@ -190,7 +251,10 @@ class DensityControl:
         if n:
             scales = model.scales[split].exp()
             axes = quat_to_rotmat(torch.nn.functional.normalize(model.quats[split]))
-            if self.transmit:
+            if self.detail is not None:
+                major = torch.where(variation[split] > 0.1, axis[split], scales.argmax(1))
+                split_children(extra, n, scales, axes, major=major[:, None])
+            elif self.transmit:
                 split_children(extra, n, scales, axes)
             elif self.native:
                 # Two independent local Gaussian offsets, rotated into world axes.
@@ -204,7 +268,7 @@ class DensityControl:
                 shift = direction * (size[split, None] * 0.5)
                 extra["means"][:n] += shift
                 extra["means"][n : 2 * n] -= shift
-            if not self.transmit:
+            if not self.transmit and self.detail is None:
                 extra["scales"][: 2 * n] -= math.log(1.6)
         result = keep, extra, len(clone), n, pruned
         return (*result, source) if return_parents else result

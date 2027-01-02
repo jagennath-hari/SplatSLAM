@@ -19,7 +19,8 @@ def reliability(photo, depth_error, depth, alpha, valid):
     return 0.3 + 0.7 * alpha.clamp(0, 1) * trust
 
 
-def mapping_losses(image, alpha, sample, *, normalized):
+def mapping_losses(image, alpha, sample, *, normalized, ssim=False):
+    from .ssim_loss import image_loss
     from .tracking_loss import apply_exposure
     from .window_adjustment import _observation
 
@@ -33,6 +34,5 @@ def mapping_losses(image, alpha, sample, *, normalized):
         covered = covered & (alpha >= 0.5)
     geometry = torch.where(covered, z - depth[..., 0], 0).abs()
     weights = reliability(photo, geometry, depth[..., 0], alpha, covered)
-    return dict(
-        main_loss=0.9 * (weights * photo).mean(), depth_loss=0.1 * (weights * geometry).mean()
-    )
+    appearance = image_loss(rgb, target, lit, weights) if ssim else (weights * photo).mean()
+    return dict(main_loss=0.9 * appearance, depth_loss=0.1 * (weights * geometry).mean())

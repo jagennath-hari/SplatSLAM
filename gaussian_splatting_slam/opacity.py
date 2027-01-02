@@ -23,10 +23,10 @@ def half_logit(logit):
     return logit - softplus(0.5 * softplus(logit))
 
 
-def split_children(extra, count, scales, axes):
-    """Match parent-center transmittance and the mixture's major-axis variance.
+def split_children(extra, count, scales, axes, *, major=None):
+    """Match parent-center transmittance and the mixture's split-axis variance.
 
-    Work along the largest local axis only. For two children with means ±s
+    Default to the largest local axis. For two children with means ±s
     and width w in parent standard deviations, use w²+s²=1. Each child's
     center contribution attenuates by exp(-s²/(2w²)). Bound the displacement
     so the compensated opacity never exceeds the original, even for nearly
@@ -41,7 +41,8 @@ def split_children(extra, count, scales, axes):
     # s <= 0.6 limits the shrink to 20% along the major axis.
     attenuation = softplus(-0.5 * softplus(parent)).clamp_max(0.5 * (0.6 / 0.8) ** 2)
     width = (1 + 2 * attenuation).rsqrt()
-    major = scales.argmax(1, keepdim=True)
+    if major is None:
+        major = scales.argmax(1, keepdim=True)
     direction = axes.gather(2, major[:, None].expand(-1, 3, -1)).squeeze(-1)
     shift = direction * scales.gather(1, major) * (2 * attenuation).sqrt() * width
     extra["means"][:count] += shift

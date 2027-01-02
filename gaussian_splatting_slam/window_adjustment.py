@@ -5,6 +5,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .raster_tracking import FrozenMap, camera_increment
+from .ssim_loss import image_loss
 from .tracking_loss import apply_exposure
 from .tracking_raster import pinhole
 from .view_cache import cached_view_value
@@ -24,13 +25,13 @@ def _observation(sample):
     return cached_view_value(sample, "observed", inputs, _prepare_targets)
 
 
-def rgbd_losses(rgb, z, sample):
+def rgbd_losses(rgb, z, sample, *, ssim=False):
     """MonoGS mapping objective, with accumulated axial depth before normalization."""
     target, lit, depth, valid = _observation(sample)
     rgb = apply_exposure(rgb, sample.get("exposure"))
-    photo = (rgb - target).abs() * lit
+    photo = image_loss(rgb, target, lit) if ssim else ((rgb - target).abs() * lit).mean()
     geometry = torch.where(valid, z - depth, 0).abs()
-    return dict(main_loss=0.9 * photo.mean(), depth_loss=0.1 * geometry.mean())
+    return dict(main_loss=0.9 * photo, depth_loss=0.1 * geometry.mean())
 
 
 _MIN_ALPHA = 0.5
@@ -62,11 +63,11 @@ class _FusedLoss(torch.autograd.Function):
         return grad * weights, ga * geometry, exposure, None, None, None, None
 
 
-def normalized_losses(image, alpha, sample, *, fused=False):
+def normalized_losses(image, alpha, sample, *, fused=False, ssim=False):
     """Supervise expected axial depth only where accumulated coverage is reliable."""
     target, lit, depth, valid = _observation(sample)
     exposure = sample.get("exposure")
-    if fused:
+    if fused and not ssim:
         ab = (
             image.new_empty(0)
             if exposure is None
@@ -75,7 +76,9 @@ def normalized_losses(image, alpha, sample, *, fused=False):
         photo, geometry = _FusedLoss.apply(image, alpha, ab, target, lit, depth, valid)
     else:
         rgb = apply_exposure(image[..., :3], exposure)
-        photo = 0.9 * ((rgb - target).abs() * lit).mean()
+        photo = 0.9 * (
+            image_loss(rgb, target, lit) if ssim else ((rgb - target).abs() * lit).mean()
+        )
         coverage = alpha[..., None]
         z = image[..., 3:4] / coverage.clamp_min(_MIN_ALPHA)
         residual = torch.where(valid & (coverage >= _MIN_ALPHA), z - depth, 0)

@@ -166,12 +166,12 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-template<bool subtiles, bool mapping, bool surface = false>
+template<bool subtiles, bool mapping, bool surface, bool absgrad>
 __global__ void composite_vjp(
     Scene s, int h, int w, const float *trans, const int *last,
     const float4 *grad_image, const float *grad_alpha,
     float2 *dxy, float3 *dconic, float4 *dfeature, float *dopacity,
-    const float2 *slopes=nullptr, float2 *dslopes=nullptr, const float *grad_second=nullptr
+    const float2 *slopes, float2 *dslopes, const float *grad_second, float *magnitude
 ) {
     __shared__ float2 plane[surface ? threads : 1];
     __shared__ unsigned overlap[subtiles ? threads : 1];
@@ -237,8 +237,18 @@ __global__ void composite_vjp(
             }
 
             // All lanes process the same Gaussian. Reduce before atomics.
-            const float gx = warp_sum(ds * (c.x * dx + c.y * dy) + tilt * slope.x);
-            const float gy = warp_sum(ds * (c.y * dx + c.z * dy) + tilt * slope.y);
+            const float ux = ds * (c.x * dx + c.y * dy) + tilt * slope.x;
+            const float uy = ds * (c.y * dx + c.z * dy) + tilt * slope.y;
+            const float gx = warp_sum(ux);
+            const float gy = warp_sum(uy);
+            // Preserve opposing per-pixel RGB-D contributions for density
+            // control only. Limit alpha compensation near empty pixels.
+            float detail = 0.f;
+            if (absgrad) {
+                const float a = ux * (0.5f * w);
+                const float b = uy * (0.5f * h);
+                detail = warp_sum(sqrtf(a*a + b*b) / fmaxf(0.25f, 1.f - trans[i]));
+            }
             const float xx = warp_sum(0.5f * ds * dx * dx);
             const float xy = warp_sum(ds * dx * dy);
             const float yy = warp_sum(0.5f * ds * dy * dy);
@@ -259,6 +269,7 @@ __global__ void composite_vjp(
                 const int g = batch.id[j];
                 atomicAdd(&dxy[g].x, gx);
                 atomicAdd(&dxy[g].y, gy);
+                if (absgrad) atomicAdd(magnitude + g, detail);
                 atomicAdd(&dconic[g].x, xx);
                 // Full packed derivative. The projection adapter converts
                 // this to gsplat's symmetric 2x2 matrix convention.
@@ -627,7 +638,7 @@ std::vector<Tensor> feature_evidence(int64_t h, int64_t w, const Tensor &ids, co
     return {sums, weights};
 }
 
-template<bool subtiles, bool mapping, bool surface=false>
+template<bool subtiles, bool mapping, bool surface=false, bool absgrad=false>
 std::vector<Tensor> backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
@@ -653,12 +664,13 @@ std::vector<Tensor> backward(
     auto dop = mapping ? at::zeros_like(opacity) : Tensor();
     const dim3 grid((w + side - 1) / side, (h + side - 1) / side);
     auto ds = surface ? at::zeros_like(xy) : Tensor();
+    auto detail = absgrad ? at::zeros({s.points}, xy.options()) : Tensor();
     if (surface && grad_second.numel()) {
         grad_second = grad_second.contiguous();
         check(grad_second,xy,at::kFloat);
         TORCH_CHECK(grad_second.sizes() == trans.sizes(), "Expected HxW second moment gradient");
     }
-    composite_vjp<subtiles,mapping,surface><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    composite_vjp<subtiles,mapping,surface,absgrad><<<grid, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
         s, h, w, trans.data_ptr<float>(), last.data_ptr<int>(),
         reinterpret_cast<const float4 *>(grad_image.data_ptr<float>()), grad_alpha.data_ptr<float>(),
         reinterpret_cast<float2 *>(dxy.data_ptr<float>()),
@@ -667,20 +679,24 @@ std::vector<Tensor> backward(
         mapping ? dop.data_ptr<float>() : nullptr,
         surface ? slope_data(slopes,xy) : nullptr,
         surface ? reinterpret_cast<float2 *>(ds.data_ptr<float>()) : nullptr,
-        surface && grad_second.numel() ? grad_second.data_ptr<float>() : nullptr);
+        surface && grad_second.numel() ? grad_second.data_ptr<float>() : nullptr,
+        absgrad ? detail.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (absgrad && surface) return {dxy, dc, df, dop, ds, detail};
+    if (absgrad) return {dxy, dc, df, dop, detail};
     if (surface) return {dxy, dc, df, dop, ds};
     if (mapping) return {dxy, dc, df, dop};
     return {dxy, dc, df};
 }
 
-template<bool subtiles, bool mapping>
+template<bool subtiles, bool mapping, bool absgrad=false>
 std::vector<Tensor> standard_backward(
     const Tensor &ids, const Tensor &bins, const Tensor &xy, const Tensor &conics,
     const Tensor &features, const Tensor &opacity, const Tensor &trans, const Tensor &last,
     const Tensor &grad_image, const Tensor &grad_alpha
 ) {
-    return backward<subtiles,mapping>(ids,bins,xy,conics,features,opacity,trans,last,grad_image,grad_alpha);
+    return backward<subtiles,mapping,false,absgrad>(
+        ids,bins,xy,conics,features,opacity,trans,last,grad_image,grad_alpha);
 }
 
 // q = normalize([1, delta[:3]/2]). The map's quaternions are unit wxyz.
@@ -959,6 +975,9 @@ std::vector<Tensor> normalized_loss(const Tensor &image, const Tensor &alpha,
     return {partials.sum(0), grad, ga};
 }
 
+#include "color_solve.cuh"
+#include "ssim_loss.cuh"
+
 template<bool subtiles>
 void bind_raster(pybind11::module_ &m) {
     m.def("evidence", [](int64_t h,int64_t w,const Tensor &ids,const Tensor &bins,
@@ -981,11 +1000,15 @@ void bind_raster(pybind11::module_ &m) {
     m.def("surface_backward", &backward<subtiles,true,true>);
     m.def("backward", &standard_backward<subtiles,false>);
     m.def("mapping_backward", &standard_backward<subtiles,true>);
+    m.def("mapping_abs_backward", &standard_backward<subtiles,true,true>);
+    m.def("surface_abs_backward", &backward<subtiles,true,true,true>);
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("color_equations", &color_equations);
+    m.def("ssim_loss", &ssim_loss);
     m.def("normalized_loss", &normalized_loss);
     m.def("filtered_intersections", &filtered_intersections);
     bind_raster<false>(m);

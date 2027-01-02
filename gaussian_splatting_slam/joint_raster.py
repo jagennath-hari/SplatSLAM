@@ -1,4 +1,4 @@
-"""Single-pass, degree-zero RGB-D rendering for joint map and keyframe updates."""
+"""Single-pass RGB-D rendering for joint map and keyframe updates."""
 
 import os
 
@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from gsplat.project_gaussians import project_gaussians
 
 from .raster_tracking import _ProjectionGrad
-from .tracking_raster import constants, pinhole, projection, render_channels
+from .tracking_raster import constants, mapping_rgb, pinhole, projection, render_channels
 
 
 class _JointProjection(torch.autograd.Function):
@@ -85,8 +85,7 @@ def render_joint(model, view, pose, near_plane, *, packed=False, moments=False):
     model.xys, model.radii = xy, radii
     if xy.requires_grad:
         xy.retain_grad()
-    # SH degree zero is independent of the viewing direction.
-    rgb = (model.features_dc * 0.28209479177387814 + 0.5).clamp_min(0)
+    rgb = mapping_rgb(model, c2w[:3, 3])
     features = torch.cat((rgb, z[:, None]), dim=1)
     slopes = None
     if "ray" in os.getenv("SPLAT_EXPERIMENTS", "").split(","):

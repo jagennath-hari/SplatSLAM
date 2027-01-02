@@ -16,6 +16,7 @@ from .metric import MetricMethod
 from .refinement import DensityControl, adaptive_scales
 from .tracking_raster import raster_visibility
 from .tracking_loss import apply_exposure
+from .view_quality import ReplayPolicy, SamplingFloor
 from .window_adjustment import WindowAdjustment, normalized_losses, rgbd_losses
 
 
@@ -173,6 +174,8 @@ class OnlineMapper:
         self.keyframes = 0
         self.frames_since_keyframe = 0
         self.history = []
+        self.replay = ReplayPolicy() if "adaptive-views" in self.experiments else None
+        self.sampling_floor = None
         self.max_points = max_points
         self.step = 0
         self.model = None
@@ -211,10 +214,13 @@ class OnlineMapper:
     def extend(self, camera, batch):
         if self.rgbd_preset:
             evidence = None
-            if self.model is not None and self.experiments & {"coverage", "prune", "stable"}:
+            residual = "residual-seeds" in self.experiments
+            if self.model is not None and (
+                residual or self.experiments & {"coverage", "prune", "stable"}
+            ):
                 from .tracking_raster import raster_evidence
 
-                evidence = raster_evidence(self.model, camera, self.near_plane)
+                evidence = raster_evidence(self.model, camera, self.near_plane, rgb=residual)
                 if self.contribution is not None:
                     consistent, contradiction = observation_masks(self.model.means, camera, batch)
                     map_policy.observe_keyframe(
@@ -225,13 +231,15 @@ class OnlineMapper:
                         consistent,
                         contradiction,
                     )
+                if residual:
+                    evidence = map_policy.residual_evidence(evidence, batch)
             coverage = "coverage" in self.experiments and evidence is not None
             anchors = batch.get("anchor_pixels") if "anchors" in self.experiments else None
             points, colors, scales = keyframe_seeds(
                 camera,
                 batch,
                 self.model is None,
-                evidence=evidence if coverage else None,
+                evidence=evidence if coverage or residual else None,
                 anchors=anchors,
                 inverse_exposure="inverse-seeds" in self.experiments,
             )
@@ -265,6 +273,9 @@ class OnlineMapper:
                     scores = map_policy.retention_score(
                         scores.sigmoid(), self.support, self.conflicts, self.contribution
                     )
+                if "residual-seeds" in self.experiments:
+                    prior = scores if "prune" in self.experiments else scores.sigmoid()
+                    scores = map_policy.residual_retention(evidence, prior)
                 scores = scores.masked_fill(~keep, torch.inf)
                 keep[scores.topk(drop, largest=False).indices] = False
                 count -= drop
@@ -282,6 +293,8 @@ class OnlineMapper:
             scales, oriented = orient_seeds(camera, batch, points, scales)
         if self.model is None:
             self.initialize(points, colors)
+            if "mip-floor" in self.experiments:
+                self.sampling_floor = SamplingFloor(points)
             if self.rgbd_preset:
                 self.model.opacities.zero_()
                 self.model.quats.zero_()
@@ -299,6 +312,7 @@ class OnlineMapper:
                     native=self.rgbd_preset,
                     conservative="prune" in self.experiments,
                     transmit="transmit" in self.experiments,
+                    structure="structure-split" in self.experiments,
                 )
             self.support = torch.zeros(n, dtype=torch.int32, device=points.device)
             self.conflicts = torch.zeros_like(self.support)
@@ -335,6 +349,8 @@ class OnlineMapper:
         split_count children, then clones, all indexed into the original rows.
         """
         n = len(additions["means"])
+        if self.sampling_floor is not None:
+            self.sampling_floor.resize(keep, n, parents)
         self.support = torch.cat((self.support[keep], self.support.new_zeros(n)))
         self.conflicts = torch.cat((self.conflicts[keep], self.conflicts.new_zeros(n)))
         if self.contribution is not None:
@@ -474,6 +490,8 @@ class OnlineMapper:
 
     def _history_views(self):
         """Select up to two distinct evicted views per joint optimizer step."""
+        if self.replay is not None:
+            return self.replay.select(self.history, self.step)
         return random.sample(self.history, min(2, len(self.history)))
 
     def _window_views(self):
@@ -491,7 +509,7 @@ class OnlineMapper:
 
     def _rgbd_losses(self, outputs, sample):
         raw_z = outputs["depth"] * outputs["depth_alpha"]
-        return rgbd_losses(outputs["rgb"], raw_z, sample)
+        return rgbd_losses(outputs["rgb"], raw_z, sample, ssim="ssim-loss" in self.experiments)
 
     def _joint_losses(self, view, sample, pose):
         if "normal" in self.experiments:
@@ -502,14 +520,19 @@ class OnlineMapper:
             )
         else:
             image, alpha = render_joint(self.model, view, pose, self.near_plane, packed=True)
+        ssim = "ssim-loss" in self.experiments
         if "uncertain" in self.experiments:
             from .uncertainty import mapping_losses
 
-            losses = mapping_losses(image, alpha, sample, normalized=self.normalize_depth)
+            losses = mapping_losses(
+                image, alpha, sample, normalized=self.normalize_depth, ssim=ssim
+            )
         elif self.normalize_depth:
-            losses = normalized_losses(image, alpha, sample, fused="fused" in self.experiments)
+            losses = normalized_losses(
+                image, alpha, sample, fused="fused" in self.experiments, ssim=ssim
+            )
         else:
-            losses = rgbd_losses(image[..., :3], image[..., 3:4], sample)
+            losses = rgbd_losses(image[..., :3], image[..., 3:4], sample, ssim=ssim)
         if pose is not None and "landmarks" in sample:
             losses["landmark_loss"] = pose.landmark_loss(image[..., 3], alpha)
         if "normal" in self.experiments:
@@ -520,6 +543,7 @@ class OnlineMapper:
         # Accumulate the sum of view gradients with one render graph live at
         # a time. The shape regularizer applies once per optimizer step.
         photo = geometry = total = 0
+        replay_ids, replay_losses = [], []
         for count, (view, sample) in enumerate(views, 1):
             depth_xy = None
             if self.rgbd_preset:
@@ -531,11 +555,19 @@ class OnlineMapper:
                 depth_xy = outputs.get("depth_xy")
                 del outputs
             loss = sum(losses.values())
+            if self.replay is not None and not bootstrap:
+                replay_ids.append(sample["frame_index"])
+                replay_losses.append((losses["main_loss"] + losses["depth_loss"]).detach())
             loss.backward()
             total = total + loss.detach()
             if self.density is not None:
                 self.density.observe(
-                    self.model, self.step + 1, *sample["image"].shape[:2], depth_xy
+                    self.model,
+                    self.step + 1,
+                    *sample["image"].shape[:2],
+                    depth_xy,
+                    view=view,
+                    sample=sample,
                 )
             photo = photo + losses["main_loss"].detach()
             geometry = geometry + losses["depth_loss"].detach()
@@ -552,6 +584,8 @@ class OnlineMapper:
             penalty = penalty + opacity.consistency(self.model)
         if not torch.isfinite(total + penalty):
             raise RuntimeError(f"Non-finite RGB-D loss at update {self.step}")
+        if replay_ids:
+            self.replay.record(replay_ids, replay_losses, self.step)
         if not bootstrap or "dual" in self.experiments:
             penalty.backward()
         return dict(main_loss=photo / count, depth_loss=geometry / count), count
@@ -560,6 +594,7 @@ class OnlineMapper:
         if iterations < 1:
             raise ValueError("Every mapping frame requires at least one RGB-D update")
         initial = self.model is None
+        previous_pairs = self.replay.pairs if self.replay is not None else 0
         adjustment = None
         if self.exposure or self.local_ba or self.rgbd_preset:
             # Keep refinement state private to each view even if the caller
@@ -584,8 +619,7 @@ class OnlineMapper:
         else:
             added, removed = self.extend(camera, batch)
         if self.keyframe_mode:
-            # Keep the checkpoint layout compatible with Splatfacto while
-            # reproducing view-independent colour (zero higher SH orders).
+            # Optional first-order coefficients have their own keyframe solver.
             self.model.features_rest.requires_grad_(False)
             if not self.rgbd_preset:
                 keyframe = self._select_keyframe(camera, batch)
@@ -691,6 +725,22 @@ class OnlineMapper:
             stats["active_keyframes"] = [s["frame_index"] for _, s in reversed(self.window)]
         if adjustment is not None:
             stats["keyframe_updates"] = adjustment.finish()
+        if self.replay is not None:
+            stats["adaptive_pairs"] = self.replay.pairs - previous_pairs
+        if self.sampling_floor is not None and keyframe:
+            supported, _ = observation_masks(self.model.means.detach(), camera, batch)
+            stats["mip_adjusted"] = self.sampling_floor.apply(self.model, camera, supported)
+        if self.experiments & {"color-ls", "selective-sh"} and keyframe and len(self.window) >= 3:
+            from .color_solve import refine
+
+            stats.update(
+                refine(
+                    self.model,
+                    self.window,
+                    self.near_plane,
+                    directional="selective-sh" in self.experiments,
+                )
+            )
         if "color-refine" in self.experiments:
             attempted = keyframe and len(self.window) >= 3
             accepted = attempted and appearance.refine_colors(

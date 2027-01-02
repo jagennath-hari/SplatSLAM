@@ -78,7 +78,7 @@ def _project_tiles(model, camera, near_plane):
     from gsplat.project_gaussians import project_gaussians
 
     xyz = model.means
-    c2w = camera.camera_to_worlds[0]
+    c2w = camera.camera_to_worlds[0, :3]
     fx, fy, cx, cy, h, w = pinhole(camera)
     view = torch.eye(4, device=xyz.device)
     view[:3, :3] = (c2w[:, :3] * constants((1, -1, -1), xyz.device)).T
@@ -104,19 +104,32 @@ def _project_tiles(model, camera, near_plane):
     return h, w, ids, bins, xy, z, conics
 
 
+def mapping_rgb(model, center):
+    """Use the same radiance for joint refinement and residual-guided insertion."""
+    if "selective-sh" in os.getenv("SPLAT_EXPERIMENTS", "").split(","):
+        from .color_solve import directional_rgb
+
+        return directional_rgb(model, center)
+    return (model.features_dc * 0.28209479177387814 + 0.5).clamp_min(0)
+
+
 @torch.no_grad()
-def raster_evidence(model, camera, near_plane):
+def raster_evidence(model, camera, near_plane, *, rgb=False):
     """Return keyframe alpha, normalized axial depth and per-Gaussian visible mass."""
     h, w, ids, bins, xy, z, conics = _project_tiles(model, camera, near_plane)
     if ids is None:
-        return xy.new_zeros(h, w), xy.new_zeros(h, w), xy.new_zeros(len(xy))
+        empty = xy.new_zeros(h, w), xy.new_zeros(h, w), xy.new_zeros(len(xy))
+        return (*empty, xy.new_zeros(h, w, 3), xy, z) if rgb else empty
     features = xy.new_zeros(len(xy), 4)
+    if rgb:
+        features[:, :3] = mapping_rgb(model, camera.camera_to_worlds[0, :3, 3])
     features[:, 3] = z.view(-1)
     image, trans, mass = _raster_backend().evidence(
         h, w, ids, bins, xy, conics, features, model.opacities.sigmoid()
     )
     alpha = 1 - trans
-    return alpha, image[..., 3] / alpha.clamp_min(1e-5), mass
+    evidence = alpha, image[..., 3] / alpha.clamp_min(1e-5), mass
+    return (*evidence, image[..., :3], xy, z) if rgb else evidence
 
 
 @torch.no_grad()
@@ -165,6 +178,7 @@ class _TrackingRaster(torch.autograd.Function):
         ctx, xy, sort_depth, radii, conics, hits, features, opacity, height, width, mapping
     ):
         ctx.mapping = mapping
+        ctx.detail = getattr(xy, "_absgrad", None) if mapping else None
         ctx.backend = _raster_backend()
 
         ids, bins = _bins(xy, sort_depth, radii, hits, height, width, conics, opacity)
@@ -185,6 +199,11 @@ class _TrackingRaster(torch.autograd.Function):
         grad_opacity = None
         if len(tensors) == 4:
             grad_xy, grad_conics, grad_features, grad_opacity = map(torch.zeros_like, tensors)
+        elif ctx.detail is not None:
+            grad_xy, grad_conics, grad_features, grad_opacity, magnitude = (
+                cuda.mapping_abs_backward(*tensors, grad_image, grad_alpha)
+            )
+            ctx.detail.add_(magnitude)
         elif ctx.mapping:
             grad_xy, grad_conics, grad_features, grad_opacity = cuda.mapping_backward(
                 *tensors, grad_image, grad_alpha
@@ -232,6 +251,7 @@ class _SurfaceRaster(torch.autograd.Function):
     @staticmethod
     def forward(ctx, xy, conics, features, opacity, slopes, ids, bins, h, w, moments):
         ctx.backend = _raster_backend()
+        ctx.detail = getattr(xy, "_absgrad", None)
 
         if ids is None:
             ctx.save_for_backward(xy, conics, features, opacity, slopes)
@@ -249,6 +269,11 @@ class _SurfaceRaster(torch.autograd.Function):
         tensors = ctx.saved_tensors
         if len(tensors) == 5:
             gradients = tuple(map(torch.zeros_like, tensors))
+        elif ctx.detail is not None:
+            *gradients, magnitude = cuda.surface_abs_backward(
+                *tensors[:-1], grad_image, grad_alpha, tensors[-1], grad_second
+            )
+            ctx.detail.add_(magnitude)
         else:
             gradients = cuda.surface_backward(
                 *tensors[:-1], grad_image, grad_alpha, tensors[-1], grad_second
@@ -273,6 +298,13 @@ def render_channels(
     moments=False,
 ):
     """Keep appearance and geometry in one pass unless opacity is learned separately."""
+    if mapping and xy.requires_grad and "absgrad" in os.getenv("SPLAT_EXPERIMENTS", "").split(","):
+        # One buffer per projection, shared by appearance and depth when
+        # they use separate compositing passes. Leave signed gradients intact.
+        detail = xy.new_zeros(len(xy))
+        xy._absgrad = detail
+        xy = xy.contiguous()
+        xy._absgrad = detail
     base = rasterize_map if mapping else rasterize
     args = xy, sort_depth, radii, conics, hits, features
     depth_opacity = opacity if geometry is None else geometry

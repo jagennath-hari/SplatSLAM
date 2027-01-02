@@ -2,16 +2,46 @@
 
 import torch
 
+from .tracking_loss import apply_exposure
+
+
+def residual_evidence(evidence, batch):
+    """Allocate detail on reliable surfaces and identify weak centers for replacement."""
+    alpha, rendered, mass, color, xy, z = evidence
+    depth = batch["depth_image"][..., 0]
+    tolerance = 0.05 + 0.08 * depth
+    agree = (depth > 0) & torch.isfinite(depth) & ((rendered - depth).abs() <= tolerance)
+    target = batch["image"].float() / 255
+    predicted = apply_exposure(color, batch.get("exposure"))
+    error = (predicted - target).abs().mean(-1)
+    # Ignore tiny differences and bound the influence of saturated outliers.
+    residual = ((error - 0.03) / 0.22).clamp(0, 1)
+    residual = torch.where(agree & (alpha >= 0.5) & torch.isfinite(error), residual, 0)
+    h, w = depth.shape
+    x, y = xy.round().long().unbind(1)
+    inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    x, y = x.clamp(0, w - 1), y.clamp(0, h - 1)
+    surface = (z.flatten() - depth[y, x]).abs() <= tolerance[y, x]
+    # A center behind a foreground edge or outside the field of view has no
+    # replacement evidence. Protect strong contributors to the current view.
+    replace = torch.where(inside & surface & (mass > 0), residual[y, x] / (1 + mass), 0)
+    return alpha, rendered, mass, residual, replace
+
+
+def residual_retention(evidence, scores):
+    """Lower the capacity ranking of low-impact splats at poorly fitted pixels."""
+    return scores * (1 - 0.25 * evidence[4])
+
 
 def sample_pixels(valid, depth, evidence=None, anchors=None):
     """Prefer uncovered pixels while preserving a uniform sample of surface detail."""
     budget = int(valid.sum()) // 128
     priority = None
     if evidence is not None:
-        alpha, rendered, _ = evidence
+        alpha, rendered, _ = evidence[:3]
         tolerance = 0.05 + 0.08 * depth
         # A confident occluder should not seed a second surface behind it.
-        covered = alpha >= 0.85
+        covered = alpha >= (0.5 if len(evidence) > 3 else 0.85)
         valid = valid & (~covered | (depth <= rendered + tolerance))
         priority = (~covered | (depth + tolerance < rendered)).flatten()
 
@@ -29,7 +59,17 @@ def sample_pixels(valid, depth, evidence=None, anchors=None):
         budget -= len(chosen)
     ids = torch.where(mask)[0]
     ids = ids[torch.randperm(len(ids), device=ids.device)]
-    if priority is not None:
+    if evidence is not None and len(evidence) > 3 and budget:
+        # Sample without replacement via an exponential race. The baseline
+        # weight reserves support everywhere, including newly exposed surfaces.
+        weight = 1 + 2 * priority[ids] + 5 * evidence[3].flatten()[ids]
+        ranked = (
+            (torch.empty_like(weight).exponential_() / weight)
+            .topk(min(budget, len(ids)), largest=False)
+            .indices
+        )
+        ids = ids[ranked]
+    elif priority is not None:
         # Reserve up to half the remaining budget for holes. When they are
         # scarce, spend the rest on detail instead of starving later keyframes.
         holes = ids[priority[ids]]
